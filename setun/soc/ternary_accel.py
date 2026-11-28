@@ -37,6 +37,8 @@ _DMA_SCALE_BURST = 3
 _DMA_TRIT_BURST = 4
 _DMA_WAIT_COMPUTE = 5
 _DMA_OUT_WRITE_WB = 6
+_DMA_PREP_1 = 7
+_DMA_PREP_2 = 8
 
 
 class TernaryAccel(Module, AutoCSR):
@@ -370,18 +372,29 @@ class TernaryAccel(Module, AutoCSR):
         n_groups_wire = Signal(17, name="n_groups_wire")
         target_load_words = Signal(17, name="target_load_words")
         trit_w_per_row_wire = Signal(17, name="trit_w_per_row_wire")
-        trit_total_words_wire = Signal(32, name="trit_total_words_wire")
-        scale_total_u16_wire = Signal(32, name="scale_total_u16_wire")
-        scale_total_words_wire = Signal(32, name="scale_total_words_wire")
+        mul_step = Signal(2, name="mul_step")
+        prep_nrows = Signal(16, name="prep_nrows")
+        prep_ngroups = Signal(17, name="prep_ngroups")
+        prep_nibs = [Signal(21, name=f"prep_nib_{k}") for k in range(4)]
+        nib_comb = [Signal(21, name=f"prep_nib_c_{k}") for k in range(4)]
+        scale_u16_comb = Signal(33, name="scale_u16_comb")
+
+        for k in range(4):
+            u4 = prep_nrows[4 * k : 4 * (k + 1)]
+            t0 = Mux(u4[0], prep_ngroups, 0)
+            t1 = Mux(u4[1], prep_ngroups << 1, 0)
+            t2 = Mux(u4[2], prep_ngroups << 2, 0)
+            t3 = Mux(u4[3], prep_ngroups << 3, 0)
+            self.comb += nib_comb[k].eq((t0 + t1) + (t2 + t3))
 
         self.comb += [
             k_plus_pad.eq(k_cols_sig + (group_size - 1)),
             n_groups_wire.eq(k_plus_pad >> g_shift),
             target_load_words.eq(n_groups_wire << wpg_act_shift),
             trit_w_per_row_wire.eq(n_groups_wire << wpg_trit_shift),
-            trit_total_words_wire.eq(num_rows_sig * trit_w_per_row_wire),
-            scale_total_u16_wire.eq(num_rows_sig * n_groups_wire),
-            scale_total_words_wire.eq((scale_total_u16_wire + 1) >> 1),
+            scale_u16_comb.eq(
+                (prep_nibs[0] + (prep_nibs[1] << 4)) + ((prep_nibs[2] << 8) + (prep_nibs[3] << 12))
+            ),
         ]
 
         # DMA Scale & Trit FIFOs (reset cleanly on clear or start)
@@ -397,7 +410,7 @@ class TernaryAccel(Module, AutoCSR):
         ]
 
         # DMA Engine State & Registers
-        dma_state = Signal(3, name="dma_state")
+        dma_state = Signal(4, name="dma_state")
         weight_dma_active = Signal(name="weight_dma_active")
         act_dma_active = Signal(name="act_dma_active")
         out_dma_active = Signal(name="out_dma_active")
@@ -416,6 +429,9 @@ class TernaryAccel(Module, AutoCSR):
         dma_trit_words_rem = Signal(32, name="dma_trit_words_rem")
         latched_trit_w_per_row = Signal(17, name="latched_trit_w_per_row")
         latched_scale_u16_total = Signal(32, name="latched_scale_u16_total")
+        latched_last_scale_idx = Signal(32, name="latched_last_scale_idx")
+        latched_out_last_idx = Signal(16, name="latched_out_last_idx")
+        nrows_m1 = Signal(16, name="nrows_m1")
         scale_emitted_cnt = Signal(32, name="scale_emitted_cnt")
         scale_half_idx = Signal(name="scale_half_idx")
 
@@ -425,22 +441,30 @@ class TernaryAccel(Module, AutoCSR):
             [Signal(32, name=f"tpack_w_{w}") for w in range(self.words_per_beat)]
         )
 
+        wb_cyc_r = Signal(name="wb_cyc_r")
+        wb_we_r = Signal(name="wb_we_r")
+        wb_sel_r = Signal(4, reset=0xF, name="wb_sel_r")
+        wb_adr_r = Signal(30, name="wb_adr_r")
+        wb_cti_r = Signal(3, name="wb_cti_r")
+        wb_rx_dat = Signal(32, name="wb_rx_dat")
+        rx_act_v = Signal(name="rx_act_v")
+        rx_scale_v = Signal(name="rx_scale_v")
+        rx_trit_v = Signal(name="rx_trit_v")
+
         dma_ack = Signal(name="dma_ack")
         self.comb += [
-            dma_ack.eq(self.dma_wb.cyc & self.dma_wb.stb & self.dma_wb.ack),
+            dma_ack.eq(wb_cyc_r & self.dma_wb.ack),
             any_dma_run.eq(weight_dma_active | act_dma_active | out_dma_active),
         ]
 
-        # Output beat count & combinational tail byte-enable strobe (Task 3.2b)
-        out_dma_beats_total = Signal(17, name="out_dma_beats_total")
+        # Output beat count & tail byte-enable decode (Task 3.2b)
         is_final_out_beat = Signal(name="is_final_out_beat")
         tail_rem_2b = Signal(2, name="tail_rem_2b")
         tail_sel_4b = Signal(4, name="tail_sel_4b")
-        out_wb_sel = Signal(4, name="out_wb_sel")
 
         self.comb += [
-            out_dma_beats_total.eq(Mux(req_en_sig, (num_rows_sig + 3) >> 2, num_rows_sig)),
-            is_final_out_beat.eq((dma_out_idx + 1) >= out_dma_beats_total),
+            nrows_m1.eq(num_rows_sig - 1),
+            is_final_out_beat.eq(dma_out_idx == latched_out_last_idx),
             tail_rem_2b.eq(num_rows_sig[0:2]),
             Case(
                 tail_rem_2b,
@@ -451,59 +475,18 @@ class TernaryAccel(Module, AutoCSR):
                     3: tail_sel_4b.eq(0b0111),
                 },
             ),
-            out_wb_sel.eq(Mux(req_en_sig & is_final_out_beat, tail_sel_4b, 0xF)),
         ]
 
-        # Wishbone DMA Master Bus Drive
-        burst_cti = Mux(burst_rem == 1, _CTI_BURST_END, _CTI_BURST_INC)
+        # Registered Wishbone DMA Master Bus Drive (zero combinational logic before bus)
         self.comb += [
             self.dma_wb.bte.eq(0),
+            self.dma_wb.cyc.eq(wb_cyc_r),
+            self.dma_wb.stb.eq(wb_cyc_r),
+            self.dma_wb.we.eq(wb_we_r),
+            self.dma_wb.sel.eq(wb_sel_r),
+            self.dma_wb.adr.eq(wb_adr_r),
+            self.dma_wb.cti.eq(wb_cti_r),
             self.dma_wb.dat_w.eq(Mux(req_en_sig, out_pack_rd.dat_r, out_rd_port.dat_r)),
-            Case(
-                dma_state,
-                {
-                    _DMA_ACT_BURST: [
-                        self.dma_wb.cyc.eq(1),
-                        self.dma_wb.stb.eq(1),
-                        self.dma_wb.we.eq(0),
-                        self.dma_wb.sel.eq(0xF),
-                        self.dma_wb.adr.eq(cur_act_waddr),
-                        self.dma_wb.cti.eq(burst_cti),
-                    ],
-                    _DMA_SCALE_BURST: [
-                        self.dma_wb.cyc.eq(1),
-                        self.dma_wb.stb.eq(1),
-                        self.dma_wb.we.eq(0),
-                        self.dma_wb.sel.eq(0xF),
-                        self.dma_wb.adr.eq(cur_scale_waddr),
-                        self.dma_wb.cti.eq(burst_cti),
-                    ],
-                    _DMA_TRIT_BURST: [
-                        self.dma_wb.cyc.eq(1),
-                        self.dma_wb.stb.eq(1),
-                        self.dma_wb.we.eq(0),
-                        self.dma_wb.sel.eq(0xF),
-                        self.dma_wb.adr.eq(cur_trit_waddr),
-                        self.dma_wb.cti.eq(burst_cti),
-                    ],
-                    _DMA_OUT_WRITE_WB: [
-                        self.dma_wb.cyc.eq(1),
-                        self.dma_wb.stb.eq(1),
-                        self.dma_wb.we.eq(1),
-                        self.dma_wb.sel.eq(out_wb_sel),
-                        self.dma_wb.adr.eq(cur_out_waddr),
-                        self.dma_wb.cti.eq(_CTI_CLASSIC),
-                    ],
-                    "default": [
-                        self.dma_wb.cyc.eq(0),
-                        self.dma_wb.stb.eq(0),
-                        self.dma_wb.we.eq(0),
-                        self.dma_wb.sel.eq(0xF),
-                        self.dma_wb.adr.eq(0),
-                        self.dma_wb.cti.eq(_CTI_CLASSIC),
-                    ],
-                },
-            ),
         ]
 
         # Output BRAM Read Port Mux (prefetch idx 0 in WAIT_COMPUTE; 2-cyc writes)
@@ -526,15 +509,15 @@ class TernaryAccel(Module, AutoCSR):
             self.out_row_data.status.eq(out_rd_port.dat_r),
         ]
 
-        # Scale & Trit FIFO Write / Read Wiring into WeightUnpacker
+        # Scale & Trit FIFO Write / Read Wiring into WeightUnpacker (from registered wb_rx_dat)
         if self.words_per_beat == 1:
-            dma_live_beat = self.dma_wb.dat_r[0:beat_bits]
+            dma_live_beat = wb_rx_dat[0:beat_bits]
             beat_complete = Signal(reset=1)
             self.comb += beat_complete.eq(1)
         else:
             dma_live_beat = Cat(
                 *[
-                    Mux(trit_sub_idx == w, self.dma_wb.dat_r, trit_pack_words[w])
+                    Mux(trit_sub_idx == w, wb_rx_dat, trit_pack_words[w])
                     for w in range(self.words_per_beat)
                 ]
             )
@@ -548,15 +531,13 @@ class TernaryAccel(Module, AutoCSR):
 
         self.comb += [
             is_trit_row_last.eq(trit_row_word_idx == (latched_trit_w_per_row - 1)),
-            scale_fifo.din.eq(self.dma_wb.dat_r),
-            scale_fifo.we.eq((dma_state == _DMA_SCALE_BURST) & dma_ack),
+            scale_fifo.din.eq(wb_rx_dat),
+            scale_fifo.we.eq(rx_scale_v),
             trit_fifo.din.eq(Cat(dma_live_beat, is_trit_row_last)),
-            trit_fifo.we.eq((dma_state == _DMA_TRIT_BURST) & dma_ack & beat_complete),
+            trit_fifo.we.eq(rx_trit_v & beat_complete),
             dma_scale_valid.eq(scale_fifo.readable & (scale_emitted_cnt < latched_scale_u16_total)),
             dma_scale_data.eq(Mux(scale_half_idx, scale_fifo.dout[16:32], scale_fifo.dout[0:16])),
-            scale_word_done.eq(
-                scale_half_idx | ((scale_emitted_cnt + 1) >= latched_scale_u16_total)
-            ),
+            scale_word_done.eq(scale_half_idx | (scale_emitted_cnt == latched_last_scale_idx)),
             scale_fifo.re.eq(
                 weight_dma_active & dma_scale_valid & self.unpacker.scale_ready & scale_word_done
             ),
@@ -633,18 +614,18 @@ class TernaryAccel(Module, AutoCSR):
         )
         dma_act_live_slice = Cat(
             *[
-                Mux(dma_act_sub_idx == w, self.dma_wb.dat_r, stage_words[w])
+                Mux(dma_act_sub_idx == w, wb_rx_dat, stage_words[w])
                 for w in range(self.words_per_slice)
             ]
         )
 
         dma_act_fire = Signal(name="dma_act_fire")
         self.comb += [
-            dma_act_fire.eq((dma_state == _DMA_ACT_BURST) & dma_ack),
+            dma_act_fire.eq(rx_act_v),
             If(
                 dma_act_fire,
                 act_wr_port.adr.eq(dma_act_idx),
-                act_wr_port.dat_w.eq(self.dma_wb.dat_r),
+                act_wr_port.dat_w.eq(wb_rx_dat),
                 act_wr_port.we.eq(1),
             ).Else(
                 act_wr_port.adr.eq(act_wr_ptr),
@@ -682,26 +663,42 @@ class TernaryAccel(Module, AutoCSR):
         wr_slice_idx = Signal(max=stripe_mem_depth, name="wr_slice_idx")
         rd_slice_idx = Signal(max=stripe_mem_depth, name="rd_slice_idx")
 
-        rem_in_rows = Signal(17, name="rem_in_rows")
-        stripe_target_rows = Signal(max=rows + 1, name="stripe_target_rows")
-        in_rows_active = Signal(name="in_rows_active")
+        t_bits = (rows + 1).bit_length()
+        r_pow2 = (rows & (rows - 1)) == 0
+        r_sh = rows.bit_length() - 1
+        num_rows_18 = Signal((18, True), name="num_rows_18")
+        cur_base_18 = Signal((18, True), name="cur_base_18")
+        adv_base_18 = Signal((18, True), name="adv_base_18")
+        cur_diff = Signal((18, True), name="cur_diff")
+        adv_diff = Signal((18, True), name="adv_diff")
+        rst_target_c = Signal(t_bits, name="rst_target_c")
+        cur_target_c = Signal(t_bits, name="cur_target_c")
+        adv_target_c = Signal(t_bits, name="adv_target_c")
+
+        stripe_target_rows = Signal(max=rows + 1, reset=min(1, rows), name="stripe_target_rows")
+        in_rows_active = Signal(reset=1, name="in_rows_active")
+        flush_row_off_r = Signal(max=max(rows, 2), reset=0, name="flush_row_off_r")
+        next_target_w = Signal(max=rows + 1, name="next_target_w")
+        stripe_adv = Signal(name="stripe_adv")
         can_accept_u = Signal(name="can_accept_u")
         u_fire = Signal(name="u_fire")
 
+        cur_ge = (~cur_diff[17]) & (cur_diff[r_sh:17] != 0 if r_pow2 else cur_diff[0:17] >= rows)
+        adv_ge = (~adv_diff[17]) & (adv_diff[r_sh:17] != 0 if r_pow2 else adv_diff[0:17] >= rows)
+        rst_ge = num_rows_sig[r_sh:16] != 0 if r_pow2 else (num_rows_sig >= rows)
+
         self.comb += [
-            If(
-                num_rows_sig > stripe_base_row,
-                rem_in_rows.eq(num_rows_sig - stripe_base_row),
-            ).Else(
-                rem_in_rows.eq(0),
-            ),
-            If(
-                rem_in_rows >= rows,
-                stripe_target_rows.eq(rows),
-            ).Else(
-                stripe_target_rows.eq(rem_in_rows),
-            ),
-            in_rows_active.eq(stripe_target_rows != 0),
+            num_rows_18.eq(num_rows_sig),
+            cur_base_18.eq(stripe_base_row),
+            adv_base_18.eq(stripe_base_row + rows),
+            cur_diff.eq(num_rows_18 - cur_base_18),
+            adv_diff.eq(num_rows_18 - adv_base_18),
+            rst_target_c.eq(Mux(rst_ge, rows, num_rows_sig[:t_bits])),
+            cur_target_c.eq(Mux(cur_diff[17], 0, Mux(cur_ge, rows, cur_diff[:t_bits]))),
+            adv_target_c.eq(Mux(adv_diff[17], 0, Mux(adv_ge, rows, adv_diff[:t_bits]))),
+            If(clear_sig | start_sig, next_target_w.eq(rst_target_c))
+            .Elif(stripe_adv, next_target_w.eq(adv_target_c))
+            .Else(next_target_w.eq(cur_target_c)),
             can_accept_u.eq(enable_sig & (~err_sticky) & (~loading_acts) & in_rows_active),
             u_fire.eq(self.unpacker.out_valid & self.unpacker.out_ready),
             self.tile.clear.eq(clear_sig | start_sig),
@@ -727,7 +724,7 @@ class TernaryAccel(Module, AutoCSR):
             ]
         else:
             self.comb += [
-                is_flush_row.eq(stripe_row_off == (stripe_target_rows - 1)),
+                is_flush_row.eq(stripe_row_off == flush_row_off_r),
                 align_ready.eq((~align_valid) | self.tile.sink.ready),
                 If(
                     ~can_accept_u,
@@ -749,7 +746,7 @@ class TernaryAccel(Module, AutoCSR):
                     sw_ports[b].dat_w.eq(packed_entry),
                     sw_ports[b].we.eq(u_fire & (~is_flush_row) & (stripe_row_off == b)),
                     sr_ports[b].adr.eq(rd_slice_idx),
-                    sr_ports[b].re.eq(u_fire & is_flush_row),
+                    sr_ports[b].re.eq(align_ready),
                 ]
 
             row_trit_sigs: list[Signal] = []
@@ -809,6 +806,7 @@ class TernaryAccel(Module, AutoCSR):
         out_commit_row = Signal(16, name="out_commit_row")
         out_commit_val48 = Signal((acc_bits, True), name="out_commit_val48")
         out_commit_sat = Signal(name="out_commit_sat")
+        out_commit_last = Signal(name="out_commit_last")
 
         self.comb += [
             self.requantize.clear.eq(clear_sig | start_sig),
@@ -830,6 +828,7 @@ class TernaryAccel(Module, AutoCSR):
                 out_commit_row.eq(self.requantize.source.row_idx),
                 out_commit_val48.eq(req_ext_48),
                 out_commit_sat.eq(self.requantize.source.saturated),
+                out_commit_last.eq(self.requantize.source.last),
             ).Else(
                 self.requantize.sink.valid.eq(0),
                 self.tile.source.ready.eq(1),
@@ -837,6 +836,7 @@ class TernaryAccel(Module, AutoCSR):
                 out_commit_row.eq(self.tile.source.row_idx),
                 out_commit_val48.eq(tile_raw_48),
                 out_commit_sat.eq(0),
+                out_commit_last.eq(self.tile.source.last),
             ),
             out_wr_port.adr.eq(out_commit_row),
             out_wr_port.dat_w.eq(out_commit_val48[0:32]),
@@ -861,7 +861,7 @@ class TernaryAccel(Module, AutoCSR):
             pack_sub_k.eq(out_commit_row[0:2]),
             pack_word_idx.eq(out_commit_row[2:16]),
             cur_i8_u8.eq(out_commit_val48[0:8]),
-            pack_is_last_row.eq((out_commit_row + 1) >= num_rows_sig),
+            pack_is_last_row.eq(out_commit_last),
             pack_flush.eq((pack_sub_k == 3) | pack_is_last_row),
             pack_live_u32.eq(Cat(pb0, pb1, pb2, pb3)),
             out_pack_wr.adr.eq(pack_word_idx),
@@ -922,11 +922,11 @@ class TernaryAccel(Module, AutoCSR):
             for w in range(self.words_per_slice)
         ]
         stage_dma_act_stmts = [
-            If(dma_act_sub_idx == w, stage_words[w].eq(self.dma_wb.dat_r))
+            If(dma_act_sub_idx == w, stage_words[w].eq(wb_rx_dat))
             for w in range(self.words_per_slice)
         ]
         tpack_stmts = [
-            If(trit_sub_idx == w, trit_pack_words[w].eq(self.dma_wb.dat_r))
+            If(trit_sub_idx == w, trit_pack_words[w].eq(wb_rx_dat))
             for w in range(self.words_per_beat)
         ]
 
@@ -935,13 +935,16 @@ class TernaryAccel(Module, AutoCSR):
 
         stripe_sync_stmts = []
         if rows == 1:
+            self.comb += stripe_adv.eq(u_fire & self.unpacker.row_last)
             stripe_sync_stmts.append(
                 If(
-                    u_fire & self.unpacker.row_last,
+                    stripe_adv,
                     stripe_base_row.eq(stripe_base_row + 1),
                 )
             )
         else:
+            stripe_end_slice = self.unpacker.row_last | (rd_slice_idx == (stripe_mem_depth - 1))
+            self.comb += stripe_adv.eq(align_ready & u_fire & is_flush_row & stripe_end_slice)
             stripe_sync_stmts.extend(
                 [
                     If(
@@ -956,29 +959,30 @@ class TernaryAccel(Module, AutoCSR):
                     ),
                     If(
                         align_ready,
+                        align_valid.eq(u_fire & is_flush_row),
+                        align_trits.eq(self.unpacker.trits_packed),
+                        align_scale.eq(self.unpacker.scale_u16),
+                        align_last.eq(self.unpacker.row_last),
+                        align_s_rows.eq(stripe_target_rows),
                         If(
                             u_fire & is_flush_row,
-                            align_valid.eq(1),
-                            align_trits.eq(self.unpacker.trits_packed),
-                            align_scale.eq(self.unpacker.scale_u16),
-                            align_last.eq(self.unpacker.row_last),
-                            align_s_rows.eq(stripe_target_rows),
                             If(
-                                self.unpacker.row_last | (rd_slice_idx == (stripe_mem_depth - 1)),
+                                stripe_end_slice,
                                 rd_slice_idx.eq(0),
                                 stripe_row_off.eq(0),
                                 stripe_base_row.eq(stripe_base_row + rows),
                             ).Else(
                                 rd_slice_idx.eq(rd_slice_idx + 1),
                             ),
-                        ).Else(
-                            align_valid.eq(0),
                         ),
                     ),
                 ]
             )
 
         self.sync += [
+            stripe_target_rows.eq(next_target_w),
+            in_rows_active.eq(next_target_w != 0),
+            flush_row_off_r.eq(Mux(next_target_w != 0, next_target_w - 1, 0)),
             If(
                 self.act_word_idx.re,
                 act_wr_ptr.eq(self.act_word_idx.storage),
@@ -1020,6 +1024,13 @@ class TernaryAccel(Module, AutoCSR):
                 rd_slice_idx.eq(0),
                 align_valid.eq(0),
                 dma_state.eq(_DMA_IDLE),
+                mul_step.eq(0),
+                wb_cyc_r.eq(0),
+                wb_we_r.eq(0),
+                wb_sel_r.eq(0xF),
+                rx_act_v.eq(0),
+                rx_scale_v.eq(0),
+                rx_trit_v.eq(0),
                 weight_dma_active.eq(0),
                 act_dma_active.eq(0),
                 out_dma_active.eq(0),
@@ -1056,6 +1067,12 @@ class TernaryAccel(Module, AutoCSR):
                 pack_bytes[0].eq(0),
                 pack_bytes[1].eq(0),
                 pack_bytes[2].eq(0),
+                wb_cyc_r.eq(0),
+                wb_we_r.eq(0),
+                wb_sel_r.eq(0xF),
+                rx_act_v.eq(0),
+                rx_scale_v.eq(0),
+                rx_trit_v.eq(0),
                 If(
                     start_err_mask != 0,
                     err_sticky.eq(1),
@@ -1079,18 +1096,24 @@ class TernaryAccel(Module, AutoCSR):
                     cur_scale_waddr.eq(self.scale_addr.storage[2:32]),
                     cur_trit_waddr.eq(self.weight_addr.storage[2:32]),
                     cur_out_waddr.eq(self.out_addr.storage[2:32]),
-                    dma_scale_words_rem.eq(scale_total_words_wire),
-                    dma_trit_words_rem.eq(trit_total_words_wire),
+                    prep_nrows.eq(num_rows_sig),
+                    prep_ngroups.eq(n_groups_wire),
+                    mul_step.eq(Mux(self.weight_addr.storage != 0, 1, 0)),
                     latched_trit_w_per_row.eq(trit_w_per_row_wire),
-                    latched_scale_u16_total.eq(scale_total_u16_wire),
+                    latched_out_last_idx.eq(Mux(req_en_sig, nrows_m1 >> 2, nrows_m1)),
                     If(
                         self.act_addr.storage != 0,
                         burst_rem.eq(target_load_words),
+                        wb_cyc_r.eq(1),
+                        wb_we_r.eq(0),
+                        wb_sel_r.eq(0xF),
+                        wb_adr_r.eq(self.act_addr.storage[2:32]),
+                        wb_cti_r.eq(Mux(target_load_words == 1, _CTI_BURST_END, _CTI_BURST_INC)),
                         dma_state.eq(_DMA_ACT_BURST),
                     )
                     .Elif(
                         self.weight_addr.storage != 0,
-                        dma_state.eq(_DMA_STREAM_ARB),
+                        dma_state.eq(_DMA_PREP_1),
                     )
                     .Elif(
                         self.out_addr.storage != 0,
@@ -1102,6 +1125,18 @@ class TernaryAccel(Module, AutoCSR):
                 ),
             )
             .Else(
+                If(
+                    mul_step == 1,
+                    *[prep_nibs[k].eq(nib_comb[k]) for k in range(4)],
+                    mul_step.eq(2),
+                ).Elif(
+                    mul_step == 2,
+                    latched_scale_u16_total.eq(scale_u16_comb[:32]),
+                    latched_last_scale_idx.eq((scale_u16_comb - 1)[:32]),
+                    dma_scale_words_rem.eq((scale_u16_comb + 1)[1:33]),
+                    dma_trit_words_rem.eq((scale_u16_comb << wpg_trit_shift)[:32]),
+                    mul_step.eq(0),
+                ),
                 # 1-cycle synchronous BRAM activation loader FSM (when act_addr == 0)
                 ld_resp_valid.eq(ld_issue_en),
                 ld_resp_idx.eq(ld_req_idx),
@@ -1119,7 +1154,25 @@ class TernaryAccel(Module, AutoCSR):
                     scale_emitted_cnt.eq(scale_emitted_cnt + 1),
                     If(scale_word_done, scale_half_idx.eq(0)).Else(scale_half_idx.eq(1)),
                 ),
-                # Wishbone Burst DMA FSM
+                # 1-stage registered Wishbone read response pipeline
+                wb_rx_dat.eq(self.dma_wb.dat_r),
+                rx_act_v.eq((dma_state == _DMA_ACT_BURST) & dma_ack),
+                rx_scale_v.eq((dma_state == _DMA_SCALE_BURST) & dma_ack),
+                rx_trit_v.eq((dma_state == _DMA_TRIT_BURST) & dma_ack),
+                If(
+                    rx_act_v,
+                    dma_act_idx.eq(dma_act_idx + 1),
+                    If((dma_act_idx + 1) >= load_word_limit, loading_acts.eq(0)),
+                ),
+                If(
+                    rx_trit_v,
+                    *tpack_stmts,
+                    If(beat_complete, trit_sub_idx.eq(0)).Else(trit_sub_idx.eq(trit_sub_idx + 1)),
+                    If(is_trit_row_last, trit_row_word_idx.eq(0)).Else(
+                        trit_row_word_idx.eq(trit_row_word_idx + 1)
+                    ),
+                ),
+                # Wishbone Burst DMA FSM (driving registered wb_*_r master FFs)
                 Case(
                     dma_state,
                     {
@@ -1127,13 +1180,14 @@ class TernaryAccel(Module, AutoCSR):
                             If(
                                 dma_ack,
                                 cur_act_waddr.eq(cur_act_waddr + 1),
-                                dma_act_idx.eq(dma_act_idx + 1),
                                 If(
                                     burst_rem == 1,
-                                    loading_acts.eq(0),
+                                    wb_cyc_r.eq(0),
                                     If(
                                         weight_dma_active,
-                                        dma_state.eq(_DMA_STREAM_ARB),
+                                        dma_state.eq(
+                                            Mux(mul_step == 1, _DMA_PREP_2, _DMA_STREAM_ARB)
+                                        ),
                                     )
                                     .Elif(
                                         out_dma_active,
@@ -1144,18 +1198,38 @@ class TernaryAccel(Module, AutoCSR):
                                     ),
                                 ).Else(
                                     burst_rem.eq(burst_rem - 1),
+                                    wb_adr_r.eq(wb_adr_r + 1),
+                                    wb_cti_r.eq(
+                                        Mux(burst_rem == 2, _CTI_BURST_END, _CTI_BURST_INC)
+                                    ),
                                 ),
                             )
                         ],
+                        _DMA_PREP_1: [dma_state.eq(_DMA_PREP_2)],
+                        _DMA_PREP_2: [dma_state.eq(_DMA_STREAM_ARB)],
                         _DMA_STREAM_ARB: [
                             If(
-                                (dma_scale_words_rem != 0) & (scale_fifo.level <= 28),
+                                (dma_scale_words_rem != 0) & (scale_fifo.level <= 27),
                                 burst_rem.eq(next_scale_burst),
+                                wb_cyc_r.eq(1),
+                                wb_we_r.eq(0),
+                                wb_sel_r.eq(0xF),
+                                wb_adr_r.eq(cur_scale_waddr),
+                                wb_cti_r.eq(
+                                    Mux(next_scale_burst == 1, _CTI_BURST_END, _CTI_BURST_INC)
+                                ),
                                 dma_state.eq(_DMA_SCALE_BURST),
                             )
                             .Elif(
-                                (dma_trit_words_rem != 0) & (trit_fifo.level <= 4),
+                                (dma_trit_words_rem != 0) & (trit_fifo.level <= 3),
                                 burst_rem.eq(next_trit_burst),
+                                wb_cyc_r.eq(1),
+                                wb_we_r.eq(0),
+                                wb_sel_r.eq(0xF),
+                                wb_adr_r.eq(cur_trit_waddr),
+                                wb_cti_r.eq(
+                                    Mux(next_trit_burst == 1, _CTI_BURST_END, _CTI_BURST_INC)
+                                ),
                                 dma_state.eq(_DMA_TRIT_BURST),
                             )
                             .Elif(
@@ -1170,29 +1244,32 @@ class TernaryAccel(Module, AutoCSR):
                                 dma_scale_words_rem.eq(dma_scale_words_rem - 1),
                                 If(
                                     burst_rem == 1,
+                                    wb_cyc_r.eq(0),
                                     dma_state.eq(_DMA_STREAM_ARB),
                                 ).Else(
                                     burst_rem.eq(burst_rem - 1),
+                                    wb_adr_r.eq(wb_adr_r + 1),
+                                    wb_cti_r.eq(
+                                        Mux(burst_rem == 2, _CTI_BURST_END, _CTI_BURST_INC)
+                                    ),
                                 ),
                             )
                         ],
                         _DMA_TRIT_BURST: [
                             If(
                                 dma_ack,
-                                *tpack_stmts,
-                                If(beat_complete, trit_sub_idx.eq(0)).Else(
-                                    trit_sub_idx.eq(trit_sub_idx + 1)
-                                ),
-                                If(is_trit_row_last, trit_row_word_idx.eq(0)).Else(
-                                    trit_row_word_idx.eq(trit_row_word_idx + 1)
-                                ),
                                 cur_trit_waddr.eq(cur_trit_waddr + 1),
                                 dma_trit_words_rem.eq(dma_trit_words_rem - 1),
                                 If(
                                     burst_rem == 1,
+                                    wb_cyc_r.eq(0),
                                     dma_state.eq(_DMA_STREAM_ARB),
                                 ).Else(
                                     burst_rem.eq(burst_rem - 1),
+                                    wb_adr_r.eq(wb_adr_r + 1),
+                                    wb_cti_r.eq(
+                                        Mux(burst_rem == 2, _CTI_BURST_END, _CTI_BURST_INC)
+                                    ),
                                 ),
                             )
                         ],
@@ -1202,6 +1279,17 @@ class TernaryAccel(Module, AutoCSR):
                                 If(
                                     out_dma_active,
                                     dma_out_idx.eq(0),
+                                    wb_cyc_r.eq(1),
+                                    wb_we_r.eq(1),
+                                    wb_adr_r.eq(cur_out_waddr),
+                                    wb_cti_r.eq(_CTI_CLASSIC),
+                                    wb_sel_r.eq(
+                                        Mux(
+                                            req_en_sig & (latched_out_last_idx == 0),
+                                            tail_sel_4b,
+                                            0xF,
+                                        )
+                                    ),
                                     dma_state.eq(_DMA_OUT_WRITE_WB),
                                 ).Else(
                                     out_dma_done.eq(1),
@@ -1214,11 +1302,22 @@ class TernaryAccel(Module, AutoCSR):
                                 dma_ack,
                                 If(
                                     is_final_out_beat,
+                                    wb_cyc_r.eq(0),
+                                    wb_we_r.eq(0),
                                     out_dma_done.eq(1),
                                     dma_state.eq(_DMA_IDLE),
                                 ).Else(
                                     dma_out_idx.eq(dma_out_idx + 1),
                                     cur_out_waddr.eq(cur_out_waddr + 1),
+                                    wb_adr_r.eq(wb_adr_r + 1),
+                                    wb_sel_r.eq(
+                                        Mux(
+                                            req_en_sig
+                                            & ((dma_out_idx + 1) == latched_out_last_idx),
+                                            tail_sel_4b,
+                                            0xF,
+                                        )
+                                    ),
                                 ),
                             )
                         ],

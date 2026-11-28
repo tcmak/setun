@@ -29,9 +29,9 @@ import numpy as np
 from setun.ref.format import PackedTernaryTensor
 from setun.ref.m0 import ternary_matvec_integer
 from setun.ref.ops import requantize_int8
-from setun.soc import DEFAULT_CSR_JSON
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+DEFAULT_CSR_JSON = REPO_ROOT / "reports" / "csr.json"
 VALID_BACKENDS: tuple[str, ...] = ("ref", "sim", "board")
 
 ERR_FLAGS: tuple[tuple[int, str], ...] = (
@@ -515,7 +515,21 @@ class AsyncAccelDriver:
         req_scale_u16: int = 1,
         req_shift: int = 0,
     ) -> None:
-        cfg_word = ((int(num_rows) & 0xFFFF) << 8) | (int(shift) & 0x3F)
+        if not (0 <= int(shift) <= 30):
+            raise ValueError(
+                f"[setun.runtime.driver:launch] shift must be in [0, 30], got {shift}."
+            )
+        if req_enable:
+            if not (0 <= int(req_shift) <= 62):
+                raise ValueError(
+                    f"[setun.runtime.driver:launch] req_shift must be in [0, 62], got {req_shift}."
+                )
+            if not (0 <= int(req_scale_u16) <= 0xFFFF):
+                raise ValueError(
+                    "[setun.runtime.driver:launch] req_scale_u16 must be in [0, 65535], "
+                    f"got {req_scale_u16}."
+                )
+        cfg_word = ((int(num_rows) & 0xFFFF) << 8) | int(shift)
         dim_word = ((int(group_size) & 0xFFFF) << 16) | (int(k_cols) & 0xFFFF)
         act_scale_bits = struct.unpack("<I", struct.pack("<f", float(act_scale)))[0]
 

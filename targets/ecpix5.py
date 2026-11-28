@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import math
+
+from litedram.core.controller import ControllerSettings
+from litedram.frontend.wishbone import LiteDRAMWishbone2Native
 from litedram.modules import MT41K256M16
 from litedram.phy.ecp5ddrphy import ECP5DDRPHY
 from liteeth.phy.ecp5rgmii import LiteEthPHYRGMII
@@ -9,8 +13,10 @@ from litex.build.generic_platform import IOStandard, Misc, Pins, Subsignal
 from litex.build.lattice import LatticeECP5Platform
 from litex.gen.genlib.misc import WaitTimer
 from litex.soc.cores.clock import ECP5PLL
+from litex.soc.integration.soc import SoCRegion
 from litex.soc.integration.soc_core import SoCCore
-from migen import ClockDomain, Instance, Module, Signal
+from litex.soc.interconnect import wishbone
+from migen import ClockDomain, If, Instance, Module, Signal
 from migen.genlib.resetsync import AsyncResetSynchronizer
 
 from setun.soc.ternary_accel import TernaryAccel
@@ -132,6 +138,47 @@ class _ECPIX5CRG(Module):
         platform.add_period_constraint(self.cd_sys2x.clk, 1e9 / (2 * sys_clk_freq))
 
 
+class _WishboneRegSlice(Module):
+    """1-stage registered Wishbone slice isolating InterconnectShared from LiteDRAM."""
+
+    def __init__(self, master: wishbone.Interface, slave: wishbone.Interface) -> None:
+        busy = Signal()
+        ack_r = Signal()
+        self.comb += master.ack.eq(ack_r)
+        self.sync += [
+            ack_r.eq(0),
+            If(
+                ~master.cyc,
+                busy.eq(0),
+                slave.cyc.eq(0),
+                slave.stb.eq(0),
+            )
+            .Elif(
+                busy,
+                If(
+                    slave.ack,
+                    busy.eq(0),
+                    slave.cyc.eq(0),
+                    slave.stb.eq(0),
+                    master.dat_r.eq(slave.dat_r),
+                    ack_r.eq(1),
+                ),
+            )
+            .Elif(
+                ~ack_r & master.cyc & master.stb,
+                busy.eq(1),
+                slave.cyc.eq(1),
+                slave.stb.eq(1),
+                slave.we.eq(master.we),
+                slave.sel.eq(master.sel),
+                slave.adr.eq(master.adr),
+                slave.dat_w.eq(master.dat_w),
+                slave.cti.eq(master.cti),
+                slave.bte.eq(master.bte),
+            ),
+        ]
+
+
 class SetunECPIX5SoC(SoCCore):
     def __init__(
         self,
@@ -169,11 +216,43 @@ class SetunECPIX5SoC(SoCCore):
                 self.crg.stop.eq(self.ddrphy.init.stop),
                 self.crg.reset.eq(self.ddrphy.init.reset),
             ]
+            dram_module = MT41K256M16(sys_clk_freq, "1:2")
             self.add_sdram(
                 "sdram",
                 phy=self.ddrphy,
-                module=MT41K256M16(sys_clk_freq, "1:2"),
-                l2_cache_size=0,
+                module=dram_module,
+                with_soc_interconnect=False,
+                controller_settings=ControllerSettings(cmd_buffer_buffered=True),
+            )
+            port = self.sdram.crossbar.get_port()
+            port.data_width = 2 ** int(math.log2(port.data_width))
+            sdram_size = (
+                2
+                ** (
+                    dram_module.geom_settings.bankbits
+                    + dram_module.geom_settings.rowbits
+                    + dram_module.geom_settings.colbits
+                )
+                * self.sdram.controller.settings.phy.nranks
+                * self.sdram.controller.settings.phy.databits
+                // 8
+            )
+            self.bus.add_region(
+                "main_ram",
+                SoCRegion(origin=self.mem_map["main_ram"], size=sdram_size, mode="rwx"),
+            )
+            wb_sdram = wishbone.Interface(
+                data_width=self.bus.data_width, address_width=32, addressing="word"
+            )
+            wb_sdram_reg = wishbone.Interface(
+                data_width=self.bus.data_width, address_width=32, addressing="word"
+            )
+            self.bus.add_slave(name="main_ram", slave=wb_sdram)
+            self.submodules.sdram_wb_reg = _WishboneRegSlice(wb_sdram, wb_sdram_reg)
+            self.submodules.wishbone_bridge = LiteDRAMWishbone2Native(
+                wishbone=wb_sdram_reg,
+                port=port,
+                base_address=self.bus.regions["main_ram"].origin,
             )
 
         self.add_uartbone(baudrate=uartbone_baudrate)

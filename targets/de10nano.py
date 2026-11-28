@@ -8,7 +8,7 @@ from litex.soc.cores.clock import CycloneVPLL
 from litex.soc.integration.soc import SoCRegion
 from litex.soc.integration.soc_core import SoCCore
 from litex.soc.interconnect import wishbone
-from migen import ClockDomain, ClockSignal, If, Instance, Module, Signal
+from migen import ClockDomain, ClockSignal, Constant, If, Instance, Module, Signal
 from migen.genlib.resetsync import AsyncResetSynchronizer
 
 from setun.soc.ternary_accel import TernaryAccel
@@ -45,40 +45,65 @@ class _DE10NanoCRG(Module):
         self.submodules.pll = pll = CycloneVPLL(speedgrade="-I7")
         self.comb += pll.reset.eq(~rst_n)
         pll.register_clkin(clk50, 50e6)
-        pll.create_clkout(self.cd_sys, sys_clk_freq)
+        pll.create_clkout(self.cd_sys, sys_clk_freq, with_reset=False)
         self.specials += AsyncResetSynchronizer(self.cd_sys, ~rst_n | ~pll.locked)
         platform.add_period_constraint(clk50, 1e9 / 50e6)
         platform.add_period_constraint(self.cd_sys.clk, 1e9 / sys_clk_freq)
 
 
 class _CycloneVHPSDDRBridge(Module):
-    """32-bit Wishbone slave bridging `0x40000000` (1 GiB) to Cyclone V `f2sdram` hard macro."""
+    """32-bit Wishbone slave bridging `0x40000000` (1 GiB) to Cyclone V `f2sdram` hard macro.
+
+    Hardware bring-up contract: on physical DE10-Nano silicon, the 1 GiB DDR3 controller is
+    owned by the ARM Cortex-A9 HPS. Preloader/U-Boot must initialize SDRAM and execute
+    `bridge_enable_handoff` (or Linux FPGA Manager must release the `fpga2sdram` reset)
+    before `TernaryAccel` issues DMA bursts; otherwise `o_waitrequest` remains asserted.
+    """
 
     def __init__(self) -> None:
         self.bus = wb = wishbone.Interface(data_width=32, address_width=30, addressing="word")
+        av_addr = Signal(30)
         av_waitreq = Signal()
         av_rdata = Signal(32)
         av_rvalid = Signal()
         av_read = Signal()
         av_write = Signal()
         rd_pending = Signal()
+        rd_aborted = Signal()
 
         req = Signal()
         self.comb += [
-            req.eq(wb.cyc & wb.stb & ~wb.ack),
-            av_write.eq(req & wb.we & ~rd_pending),
-            av_read.eq(req & ~wb.we & ~rd_pending),
+            av_addr.eq(wb.adr[:28]),
+            req.eq(wb.cyc & wb.stb & ~wb.ack & ~rd_pending),
+            av_write.eq(req & wb.we),
+            av_read.eq(req & ~wb.we),
         ]
         self.sync += [
             wb.ack.eq(0),
-            If(av_write & ~av_waitreq, wb.ack.eq(1)),
-            If(av_read & ~av_waitreq, rd_pending.eq(1)),
-            If(rd_pending & av_rvalid, wb.dat_r.eq(av_rdata), wb.ack.eq(1), rd_pending.eq(0)),
+            If(
+                rd_pending,
+                If(~wb.cyc, rd_aborted.eq(1)),
+                If(
+                    av_rvalid,
+                    rd_pending.eq(0),
+                    rd_aborted.eq(0),
+                    If(wb.cyc & ~rd_aborted, wb.dat_r.eq(av_rdata), wb.ack.eq(1)),
+                ),
+            )
+            .Elif(av_write & ~av_waitreq, wb.ack.eq(1))
+            .Elif(
+                av_read & ~av_waitreq,
+                If(av_rvalid, wb.dat_r.eq(av_rdata), wb.ack.eq(1)).Else(
+                    rd_pending.eq(1),
+                    rd_aborted.eq(0),
+                ),
+            ),
         ]
         self.specials += Instance(
             "cyclonev_hps_interface_fpga2sdram",
             i_clk=ClockSignal("sys"),
-            i_address=wb.adr,
+            i_address=av_addr,
+            i_burstcount=Constant(1, 8),
             i_byteenable=wb.sel,
             i_read=av_read,
             i_write=av_write,

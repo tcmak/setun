@@ -76,12 +76,12 @@ CANDIDATE_BOARDS = [
         "mem_gbps": 1.6,
     },
     {
-        "name": "Radiona ULX3S (Lattice ECP5-85F, SDRAM)",
+        "name": "Lattice ECP5-5G Versa (Lattice ECP5-45F, DDR3)",
         "vendor": "ecp5",
         "logic_unit": "LUT4",
-        "logic_cap": 83_640,
-        "dsps": 156,
-        "mem_gbps": 0.3,
+        "logic_cap": 43_848,
+        "dsps": 72,
+        "mem_gbps": 1.2,
     },
     {
         "name": "Terasic DE10-Nano (Intel Cyclone V 5CSEBA6, HPS DDR3)",

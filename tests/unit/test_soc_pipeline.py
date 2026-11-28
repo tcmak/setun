@@ -488,7 +488,9 @@ def test_soc_result_hi_lo_48bit_sign_extension_and_act_ptr_wrap() -> None:
             yield accel.trit_valid.eq(0)
             yield accel.trit_last.eq(0)
             yield accel.scale_valid.eq(0)
-            for _ in range(3):
+            for _ in range(24):
+                if (yield accel.status.fields.rows_completed) >= (r_idx + 1):
+                    break
                 yield
 
             lo = yield accel.result_lo.status
@@ -735,7 +737,7 @@ def test_soc_3_1b_start_multirow_requantize_and_illegal_params() -> None:
         assert ((st_after_start >> 4) & 0x1) == 0 and ((st_after_start >> 8) & 0xF) == 0
 
         yield from _stream_weights()
-        for _ in range(12):
+        for _ in range(24):
             yield
 
         st_done = yield from wb_read(addrs["ternary_accel_status"])
@@ -757,7 +759,7 @@ def test_soc_3_1b_start_multirow_requantize_and_illegal_params() -> None:
         # enable=1 (b0), start=1 (b2), req_enable=1 (b3), req_sym=1 (b4) -> 0b11101
         yield from wb_write(addrs["ternary_accel_ctrl"], 0b11101)
         yield from _stream_weights()
-        for _ in range(16):
+        for _ in range(28):
             yield
 
         st_req = yield from wb_read(addrs["ternary_accel_status"])

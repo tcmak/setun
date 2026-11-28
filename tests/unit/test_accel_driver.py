@@ -711,3 +711,31 @@ def test_sim_launcher_and_process_helpers_unit(
     close_raises["flag"] = True
     with drv_mod.open_backend("sim", rows=4, lanes=16, group_size=64, ram_init=ram_bin) as sim_drv:
         assert sim_drv.read_csr("ctrl_scratch") == 0xCAFE_1958
+
+
+def test_driver_import_decoupled_from_migen_and_shift_validation() -> None:
+    """Verify importing setun.runtime.driver avoids migen/litex and launch() validates shifts."""
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, setun.runtime.driver; "
+            "assert 'migen' not in sys.modules and 'litex' not in sys.modules",
+        ],
+        check=True,
+    )
+    drv = AccelDriver(AsyncAccelDriver(RefBusBackend()))
+    for bad_kw in (
+        {"shift": -1},
+        {"shift": 31},
+        {"req_enable": True, "req_shift": -1},
+        {"req_enable": True, "req_shift": 63},
+        {"req_enable": True, "req_scale_u16": -1},
+        {"req_enable": True, "req_scale_u16": 0x10000},
+    ):
+        kw = {"num_rows": 4, "k_cols": 128, "group_size": 128, "shift": 0, **bad_kw}
+        with pytest.raises(ValueError, match="setun.runtime.driver:launch"):
+            drv.launch(**kw)

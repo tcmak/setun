@@ -40,7 +40,8 @@ def _write_cyclonev_yosys_shims(gw: Path, soc: SetunDE10NanoSoC) -> Path:
         f"(* blackbox *) module ALTPLL #({', '.join(pll_params)}) "
         f"({', '.join(pll_ports)}); endmodule\n"
         "(* blackbox *) module cyclonev_hps_interface_fpga2sdram(\n"
-        "  input clk, read, write, input [29:0] address, input [3:0] byteenable,\n"
+        "  input clk, read, write, input [29:0] address,\n"
+        "  input [7:0] burstcount, input [3:0] byteenable,\n"
         "  input [31:0] writedata, output [31:0] readdata, output readdatavalid, waitrequest\n"
         "); endmodule\n",
         "utf-8",

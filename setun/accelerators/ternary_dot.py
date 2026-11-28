@@ -90,7 +90,7 @@ class TernaryDot(Module):
 
         # Balanced binary adder tree with +1 bit growth per level
         total_levels = lanes.bit_length() - 1
-        mid_level = total_levels // 2
+        mid_level = max((total_levels - 1) // 2, 0)
         valid_s1 = Signal(name="valid_s1")
 
         lvl = 0
