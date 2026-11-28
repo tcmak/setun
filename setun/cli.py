@@ -10,13 +10,18 @@ from pathlib import Path
 from setun import __version__
 from setun.ref.m0 import load_m0_model
 from setun.runtime.driver import add_backend_argument
-from setun.runtime.m0_runner import run_m0_greedy
+from setun.runtime.m0_runner import open_m0_backend, run_m0_greedy
 from setun.runtime.trace import (
     TraceRecorder,
     diff_traces,
     format_diff_report,
     load_trace,
     save_trace,
+)
+from setun.runtime.weight_loader import (
+    export_ttape_sd_image,
+    load_ttape_to_ddr,
+    verify_ttape_container,
 )
 
 
@@ -87,6 +92,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument("--rand-reset-seed", type=int, default=None)
     run_p.add_argument("--ram-jitter-seed", type=int, default=0)
+    run_p.add_argument(
+        "--verify-weights",
+        action="store_true",
+        default=None,
+        help="Force DDR readback FNV-1a verification (enabled automatically on --backend board)",
+    )
+
+    lw_p = subparsers.add_parser(
+        "load-weights",
+        help=("Stream .ttape weights to DDR or export SD image with FNV-1a verification (6.4)"),
+    )
+    lw_p.add_argument("model", type=Path, help="Path to .ttape model file")
+    add_backend_argument(lw_p, default="board")
+    lw_p.add_argument(
+        "--sd-out",
+        type=Path,
+        default=None,
+        help="Export raw .ddr.bin + .ddr.json manifest to directory instead of bus upload",
+    )
+    lw_p.add_argument(
+        "--base-addr",
+        type=lambda x: int(x, 0),
+        default=0x4000_0000,
+        help="DDR base address for --sd-out export (default: 0x40000000)",
+    )
+    lw_p.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="Skip DDR readback FNV-1a verification after bus upload",
+    )
 
     diff_p = subparsers.add_parser(
         "diff",
@@ -128,6 +163,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         raise ValueError(f"[setun run] --clk-mhz must be > 0, got {args.clk_mhz}.")
 
     clk_hz = (args.clk_mhz * 1e6) if args.clk_mhz is not None else None
+    if args.model.suffix == ".ttape":
+        verify_ttape_container(args.model)
     model = load_m0_model(args.model)
 
     recorder = (
@@ -160,6 +197,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         clk_freq_hz=clk_hz,
         rand_reset_seed=args.rand_reset_seed,
         ram_wait_jitter_seed=args.ram_jitter_seed,
+        board_uri=args.board_uri,
+        csr_json=args.csr_json,
+        verify_weights=args.verify_weights,
         on_token=_emit_token,
         trace_hook=recorder,
     )
@@ -208,6 +248,37 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     return 0 if res.matched else 1
 
 
+def _cmd_load_weights(args: argparse.Namespace) -> int:
+    if args.sd_out is not None:
+        rep_sd = export_ttape_sd_image(args.model, args.sd_out, base_addr=args.base_addr)
+        print(
+            f"[setun load-weights] mode=sd bin={rep_sd.bin_path} manifest={rep_sd.manifest_path} "
+            f"bytes={rep_sd.arena_size_bytes} hdr_fnv1a32=0x{rep_sd.header_fnv1a_32:08x} "
+            f"arena_fnv1a32=0x{rep_sd.arena_fnv1a_32:08x} MB/s={rep_sd.mb_per_sec:.4f}",
+            file=sys.stderr,
+        )
+        print(rep_sd.uboot_fatload_cmd)
+        return 0
+
+    model = load_m0_model(args.model)
+    with open_m0_backend(
+        model,
+        args.backend,
+        board_uri=args.board_uri,
+        csr_json=args.csr_json,
+    ) as drv:
+        rep = load_ttape_to_ddr(args.model, drv, verify=not args.no_verify)
+    print(
+        f"[setun load-weights] backend={args.backend} model={rep.model_name} "
+        f"base=0x{rep.base_addr:08x} bytes={rep.arena_size_bytes} "
+        f"hdr_fnv1a32=0x{(rep.header_fnv1a_32 or 0):08x} "
+        f"arena_fnv1a32=0x{rep.arena_fnv1a_32:08x} verified={rep.verified} "
+        f"write_MB/s={rep.write_mb_per_sec:.4f} verify_MB/s={rep.verify_mb_per_sec:.4f}",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -215,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run(args)
     if args.command == "diff":
         return _cmd_diff(args)
+    if args.command == "load-weights":
+        return _cmd_load_weights(args)
     parser.print_help()
     return 0
 

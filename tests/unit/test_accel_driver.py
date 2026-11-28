@@ -207,8 +207,8 @@ def test_accel_driver_ref_backend_and_guards() -> None:
         parsed = parser.parse_args(["--backend", b_name])
         assert parsed.backend == b_name
 
-    with pytest.raises(NotImplementedError, match="3.3b"):
-        with open_backend("board"):
+    with pytest.raises(ValueError, match="Unsupported board URI"):
+        with open_backend("board", board_uri="invalid://host"):
             pass
 
     with pytest.raises(ValueError, match="Unsupported backend"):
@@ -388,8 +388,8 @@ def test_sync_driver_guards_and_ref_edge_cases() -> None:
         with open_backend("invalid"):
             pass
 
-    with pytest.raises(NotImplementedError, match="Task 3.3b"):
-        with open_backend("board"):
+    with pytest.raises(ValueError, match="Unsupported board URI"):
+        with open_backend("board", board_uri="invalid://host"):
             pass
 
     with open_backend("ref", rows=4, lanes=16, group_size=64, beat_bits=64) as drv:

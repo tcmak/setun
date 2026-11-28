@@ -4,7 +4,7 @@ Supports:
   - CocotbWishboneBackend (`cocotb`-direct master over SetunSimSoC.host_wb)
   - EtherboneBackend / LitexSimSession (`--backend sim` via litex_server + RemoteClient)
   - RefBusBackend (`--backend ref` golden behavioral bus backend for fast unit tests)
-  - `--backend board` placeholder raising NotImplementedError until Season 3 Task 3.3b
+  - `--backend board` stdlib Etherbone (UDP/TCP) & UARTBone transport (Task 3.3b)
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
@@ -33,6 +34,7 @@ from setun.ref.ops import requantize_int8
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CSR_JSON = REPO_ROOT / "reports" / "csr.json"
 VALID_BACKENDS: tuple[str, ...] = ("ref", "sim", "board")
+DEFAULT_BOARD_URI = "udp://192.168.1.50:1234"
 
 ERR_FLAGS: tuple[tuple[int, str], ...] = (
     (0x1, "ERR_K_INVALID"),
@@ -868,17 +870,373 @@ def _open_litex_sim_driver(
         _terminate_proc(vsim_proc)
 
 
+_EB_PKT_HDR = b"\x4e\x6f\x10\x44\x00\x00\x00\x00"
+_EB_PROBE_REQ = b"\x4e\x6f\x11\x44\x00\x00\x00\x00\x00\x00\x00\x00"
+_UARTBONE_CMD_WRITE_INCR = 0x01
+_UARTBONE_CMD_READ_INCR = 0x02
+
+
+def _encode_eb_write(addr: int, words: Sequence[int]) -> bytes:
+    cnt = len(words)
+    hdr = _EB_PKT_HDR + struct.pack(">BBBB", 0x00, 0x0F, cnt, 0)
+    body = struct.pack(f">I{cnt}I", addr & 0xFFFF_FFFF, *(int(w) & 0xFFFF_FFFF for w in words))
+    return hdr + body
+
+
+def _encode_eb_read(read_id: int, addr: int, count: int) -> bytes:
+    hdr = _EB_PKT_HDR + struct.pack(">BBBB", 0x00, 0x0F, 0, count)
+    addrs = [(addr + 4 * i) & 0xFFFF_FFFF for i in range(count)]
+    return hdr + struct.pack(f">I{count}I", read_id & 0xFFFF_FFFF, *addrs)
+
+
+def _decode_eb_reply(raw: bytes, expected_count: int) -> tuple[int, list[int]]:
+    min_len = 16 + 4 * expected_count
+    if len(raw) < min_len or raw[:2] != b"\x4e\x6f":
+        raise RuntimeError(
+            f"[setun.runtime.driver] malformed Etherbone reply "
+            f"({len(raw)} B, expected >= {min_len} B)."
+        )
+    wcount = raw[10]
+    if wcount != expected_count:
+        raise RuntimeError(
+            f"[setun.runtime.driver] Etherbone wcount mismatch "
+            f"(expected {expected_count}, got {wcount})."
+        )
+    unpacked = struct.unpack(f">I{wcount}I", raw[12 : 16 + 4 * wcount])
+    return int(unpacked[0]), [int(w) for w in unpacked[1:]]
+
+
+class StdlibEtherboneClient:
+    """Zero-dependency LiteX Etherbone client over UDP (`udp://`) or TCP (`eb-tcp://`)."""
+
+    def __init__(
+        self,
+        host: str = "192.168.1.50",
+        port: int = 1234,
+        *,
+        tcp: bool = False,
+        timeout: float = 1.0,
+        retries: int = 5,
+        probe: bool = True,
+    ) -> None:
+        self.host = host
+        self.port = int(port)
+        self.tcp = tcp
+        self.timeout = float(timeout)
+        self.retries = max(1, int(retries))
+        self.probe_on_open = probe and not tcp
+        self._sock: socket.socket | None = None
+        self._read_id = 0
+
+    def open(self) -> None:
+        if self._sock is not None:
+            return
+        if self.tcp:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(self.timeout)
+            sock.connect((self.host, self.port))
+            self._sock = sock
+            return
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(self.timeout)
+        if self.host not in ("127.0.0.1", "localhost"):
+            try:
+                sock.bind(("", self.port))
+            except OSError:
+                sock.bind(("", 0))
+        else:
+            sock.bind(("127.0.0.1", 0))
+        self._sock = sock
+
+        if self.probe_on_open:
+            for _ in range(self.retries):
+                try:
+                    sock.sendto(_EB_PROBE_REQ, (self.host, self.port))
+                    reply, _ = sock.recvfrom(8192)
+                    if len(reply) >= 8 and reply[:2] == b"\x4e\x6f" and ((reply[2] >> 1) & 1) == 1:
+                        return
+                except TimeoutError:
+                    continue
+            self.close()
+            raise TimeoutError(
+                f"[setun.runtime.driver] Etherbone UDP probe timed out at {self.host}:{self.port}."
+            )
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            finally:
+                self._sock = None
+
+    def _recv_exact_tcp(self, n_bytes: int) -> bytes:
+        assert self._sock is not None
+        buf = bytearray()
+        while len(buf) < n_bytes:
+            chunk = self._sock.recv(n_bytes - len(buf))
+            if not chunk:
+                raise ConnectionError(
+                    "[setun.runtime.driver] Etherbone TCP peer closed connection."
+                )
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def write(self, addr: int, datas: int | Sequence[int]) -> None:
+        assert self._sock is not None
+        words = [datas] if isinstance(datas, int) else list(datas)
+        pkt = _encode_eb_write(addr, words)
+        if self.tcp:
+            self._sock.sendall(pkt)
+        else:
+            self._sock.sendto(pkt, (self.host, self.port))
+
+    def read(self, addr: int, length: int | None = None) -> int | list[int]:
+        assert self._sock is not None
+        cnt = 1 if length is None else int(length)
+        if self.tcp:
+            self._read_id = (self._read_id + 1) & 0xFFFF_FFFF
+            self._sock.sendall(_encode_eb_read(self._read_id, addr, cnt))
+            hdr = self._recv_exact_tcp(12)
+            wcount, rcount = hdr[10], hdr[11]
+            rem = (4 * wcount + 4 if wcount else 0) + (4 * (rcount + 1) if rcount else 0)
+            body = self._recv_exact_tcp(rem)
+            ret_id, words = _decode_eb_reply(hdr + body, cnt)
+            if ret_id != self._read_id:
+                raise RuntimeError(
+                    f"[setun.runtime.driver] Etherbone TCP id mismatch "
+                    f"(0x{ret_id:08x} != 0x{self._read_id:08x})."
+                )
+            return words[0] if length is None else words
+
+        for _ in range(self.retries):
+            self._read_id = (self._read_id + 1) & 0xFFFF_FFFF
+            self._sock.sendto(_encode_eb_read(self._read_id, addr, cnt), (self.host, self.port))
+            while True:
+                try:
+                    raw, _ = self._sock.recvfrom(8192)
+                except TimeoutError:
+                    break
+                ret_id, words = _decode_eb_reply(raw, cnt)
+                if ret_id == self._read_id:
+                    return words[0] if length is None else words
+        raise TimeoutError(
+            f"[setun.runtime.driver] Etherbone UDP read timed out @ 0x{addr:08x} "
+            f"({self.host}:{self.port})."
+        )
+
+
+def _uartbone_max_write_words(baudrate: int) -> int:
+    if baudrate <= 0:
+        raise ValueError(f"[setun.runtime.driver] baudrate must be > 0, got {baudrate}.")
+    max_bytes = int(0.05 / (10.0 / float(baudrate)))
+    return max(1, min(255, (max_bytes - 6) // 4))
+
+
+class StdlibUARTBoneClient:
+    """UARTBone master over serial (`uart:///dev/ttyUSB1`) or TCP (`uart-tcp://host:port`)."""
+
+    def __init__(
+        self,
+        target: str,
+        *,
+        baudrate: int = 1_000_000,
+        tcp_port: int | None = None,
+        timeout: float = 2.0,
+    ) -> None:
+        self.target = target
+        self.baudrate = int(baudrate)
+        self.tcp_port = tcp_port
+        self.timeout = float(timeout)
+        self.max_write_words = _uartbone_max_write_words(self.baudrate)
+        self._sock: socket.socket | None = None
+        self._ser = None
+
+    def open(self) -> None:
+        if self._sock is not None or self._ser is not None:
+            return
+        if self.tcp_port is not None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(self.timeout)
+            sock.connect((self.target, self.tcp_port))
+            self._sock = sock
+        else:
+            import serial  # type: ignore[import-untyped]
+
+            self._ser = serial.serial_for_url(self.target, self.baudrate, timeout=0.05)
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            finally:
+                self._sock = None
+        if self._ser is not None:
+            try:
+                self._ser.close()
+            finally:
+                self._ser = None
+
+    def _send_all(self, data: bytes) -> None:
+        if self._sock is not None:
+            self._sock.sendall(data)
+            return
+        assert self._ser is not None
+        pos = 0
+        while pos < len(data):
+            pos += int(self._ser.write(data[pos:]))
+
+    def _recv_exact(self, n_bytes: int) -> bytes:
+        buf = bytearray()
+        if self._sock is not None:
+            while len(buf) < n_bytes:
+                chunk = self._sock.recv(n_bytes - len(buf))
+                if not chunk:
+                    raise TimeoutError(
+                        f"[setun.runtime.driver] UARTBone socket EOF ({len(buf)}/{n_bytes} B)."
+                    )
+                buf.extend(chunk)
+            return bytes(buf)
+
+        assert self._ser is not None
+        deadline = time.monotonic() + self.timeout
+        while len(buf) < n_bytes:
+            chunk = self._ser.read(n_bytes - len(buf))
+            if chunk:
+                buf.extend(chunk)
+                deadline = time.monotonic() + self.timeout
+            elif time.monotonic() > deadline:
+                time.sleep(0.2)
+                self._ser.reset_input_buffer()
+                raise TimeoutError(
+                    f"[setun.runtime.driver] UARTBone serial timeout ({len(buf)}/{n_bytes} B)."
+                )
+        return bytes(buf)
+
+    def write(self, addr: int, datas: int | Sequence[int]) -> None:
+        words = [datas] if isinstance(datas, int) else list(datas)
+        offset = 0
+        total = len(words)
+        while offset < total:
+            cnt = min(total - offset, self.max_write_words)
+            word_addr = ((addr // 4) + offset) & 0xFFFF_FFFF
+            chunk = [int(w) & 0xFFFF_FFFF for w in words[offset : offset + cnt]]
+            pkt = struct.pack(f">BBI{cnt}I", _UARTBONE_CMD_WRITE_INCR, cnt, word_addr, *chunk)
+            self._send_all(pkt)
+            offset += cnt
+
+    def read(self, addr: int, length: int | None = None) -> int | list[int]:
+        cnt = 1 if length is None else int(length)
+        pkt = struct.pack(">BBI", _UARTBONE_CMD_READ_INCR, cnt, (addr // 4) & 0xFFFF_FFFF)
+        self._send_all(pkt)
+        raw = self._recv_exact(4 * cnt)
+        words = [int(w) for w in struct.unpack(f">{cnt}I", raw)]
+        return words[0] if length is None else words
+
+
+def _create_board_client(board_uri: str):
+    """Instantiate a stdlib board transport client from `board_uri`."""
+    parsed = urlparse(board_uri)
+    qs = parse_qs(parsed.query)
+    timeout = float(qs.get("timeout", ["1.0"])[0])
+
+    if parsed.scheme in ("udp", "etherbone"):
+        host = parsed.hostname or "192.168.1.50"
+        port = parsed.port or 1234
+        probe = qs.get("probe", ["1"])[0] != "0"
+        return StdlibEtherboneClient(host=host, port=port, tcp=False, timeout=timeout, probe=probe)
+    if parsed.scheme == "eb-tcp":
+        if not parsed.hostname or not parsed.port:
+            raise ValueError(
+                f"[setun.runtime.driver] eb-tcp URI requires host:port, got {board_uri!r}."
+            )
+        return StdlibEtherboneClient(
+            host=parsed.hostname, port=parsed.port, tcp=True, timeout=timeout, probe=False
+        )
+    if parsed.scheme == "uart-tcp":
+        if not parsed.hostname or not parsed.port:
+            raise ValueError(
+                f"[setun.runtime.driver] uart-tcp URI requires host:port, got {board_uri!r}."
+            )
+        baud = int(qs.get("baud", ["1000000"])[0])
+        return StdlibUARTBoneClient(
+            parsed.hostname, baudrate=baud, tcp_port=parsed.port, timeout=max(timeout, 2.0)
+        )
+    if parsed.scheme == "uart":
+        dev = parsed.path or parsed.netloc
+        if not dev:
+            raise ValueError(
+                "[setun.runtime.driver] uart URI requires device path "
+                f"(e.g. uart:///dev/ttyUSB1), got {board_uri!r}."
+            )
+        baud = int(qs.get("baud", ["1000000"])[0])
+        return StdlibUARTBoneClient(dev, baudrate=baud, timeout=max(timeout, 2.0))
+
+    raise ValueError(
+        f"[setun.runtime.driver] Unsupported board URI {board_uri!r}: expected scheme in "
+        "('udp', 'eb-tcp', 'uart', 'uart-tcp')."
+    )
+
+
+@contextmanager
+def _open_board_driver(
+    *,
+    board_uri: str | None = None,
+    csr_json: Path | str | None = None,
+    check_link: bool = True,
+) -> Iterator[AccelDriver]:
+    uri = board_uri or os.environ.get("SETUN_BOARD_URI") or DEFAULT_BOARD_URI
+    csr_path = Path(csr_json or os.environ.get("SETUN_CSR_JSON") or DEFAULT_CSR_JSON)
+    layout = CSRLayout(csr_path)
+    client = _create_board_client(uri)
+    client.open()
+    try:
+        eb = EtherboneBackend(client, poll_sleep_s=0.0)
+        drv = AccelDriver(AsyncAccelDriver(eb, csr_layout=layout))
+        if check_link and "ctrl_scratch" in layout.registers:
+            orig = drv.read_csr("ctrl_scratch")
+            probe_val = 0x53455431  # 'SET1'
+            drv.write_csr("ctrl_scratch", probe_val)
+            got = drv.read_csr("ctrl_scratch")
+            drv.write_csr("ctrl_scratch", orig)
+            if got != probe_val:
+                raise RuntimeError(
+                    f"[setun.runtime.driver] Board CSR scratch probe failed on {uri}: "
+                    f"wrote 0x{probe_val:08x}, read 0x{got:08x}."
+                )
+        yield drv
+    finally:
+        client.close()
+
+
 def add_backend_argument(
     parser: argparse.ArgumentParser,
     *,
     default: str = "ref",
 ) -> None:
-    """Register canonical `--backend ref|sim|board` CLI flag (Task 3.3a)."""
+    """Register canonical `--backend ref|sim|board` and board link CLI flags (Task 3.3a/3.3b)."""
     parser.add_argument(
         "--backend",
         choices=VALID_BACKENDS,
         default=default,
         help="Execution backend: 'ref' (golden Python), 'sim' (LiteX SimSoC), or 'board' (S3 FPGA)",
+    )
+    parser.add_argument(
+        "--board-uri",
+        type=str,
+        default=None,
+        help=(
+            "Board transport URI for --backend board (default: $SETUN_BOARD_URI or "
+            f"{DEFAULT_BOARD_URI!r}; supports udp://, eb-tcp://, uart://, uart-tcp://)"
+        ),
+    )
+    parser.add_argument(
+        "--csr-json",
+        type=Path,
+        default=None,
+        help="Optional board csr.json override for --backend board (default: reports/csr.json)",
     )
 
 
@@ -896,6 +1254,8 @@ def open_backend(
     ram_init: Path | str | None = None,
     rand_reset_seed: int | None = None,
     ram_wait_jitter_seed: int = 0,
+    board_uri: str | None = None,
+    csr_json: Path | str | None = None,
 ) -> Iterator[AccelDriver]:
     """Open an AccelDriver session for `backend` in ('ref', 'sim', 'board')."""
     if backend not in VALID_BACKENDS:
@@ -904,10 +1264,9 @@ def open_backend(
             f"expected one of {VALID_BACKENDS}."
         )
     if backend == "board":
-        raise NotImplementedError(
-            "[setun.runtime.driver:open_backend] '--backend board' hardware transport is "
-            "scheduled for Season 3 Task 3.3b (FPGA board bring-up)."
-        )
+        with _open_board_driver(board_uri=board_uri, csr_json=csr_json) as board_drv:
+            yield board_drv
+        return
     if backend == "ref":
         ref_bus = RefBusBackend(
             rows=rows,

@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
-from setun.ref.format import PackedTernaryTensor
 from setun.ref.m0 import (
     KVCache,
     M0Model,
@@ -20,6 +20,12 @@ from setun.ref.m0 import (
     softmax,
 )
 from setun.runtime.driver import AccelDriver, open_backend
+from setun.runtime.weight_loader import (
+    StagedProjection,
+    TTapeChecksumSummary,
+    WeightLoadReport,
+    stage_m0_model_to_ddr,
+)
 
 PROJ_NAMES: tuple[str, ...] = (
     "q_proj",
@@ -30,17 +36,6 @@ PROJ_NAMES: tuple[str, ...] = (
     "up_proj",
     "down_proj",
 )
-
-
-def _align16(addr: int) -> int:
-    return (addr + 15) & ~15
-
-
-@dataclass(frozen=True)
-class _StagedProj:
-    w_addr: int
-    s_addr: int
-    proj: PackedTernaryTensor
 
 
 @dataclass(frozen=True)
@@ -68,6 +63,8 @@ def open_m0_backend(
     rows: int = 4,
     rand_reset_seed: int | None = None,
     ram_wait_jitter_seed: int = 0,
+    board_uri: str | None = None,
+    csr_json: Path | str | None = None,
 ) -> Iterator[AccelDriver]:
     """Open an AccelDriver sized to `model.config` dimensions and group/lane geometry."""
     cfg = model.config
@@ -88,6 +85,8 @@ def open_m0_backend(
         max_rows=max_rows,
         rand_reset_seed=rand_reset_seed,
         ram_wait_jitter_seed=ram_wait_jitter_seed,
+        board_uri=board_uri,
+        csr_json=csr_json,
     ) as drv:
         yield drv
 
@@ -102,6 +101,8 @@ class HybridM0Runner:
         *,
         clk_freq_hz: float | None = None,
         gemv_fault_hook: Callable[[int, str, np.ndarray], np.ndarray] | None = None,
+        verify_weights: bool = False,
+        container_crc: TTapeChecksumSummary | None = None,
     ) -> None:
         self.model = model
         self.driver = driver
@@ -116,45 +117,16 @@ class HybridM0Runner:
         self.total_cycles: int = 0
         self.total_bus_beats: int = 0
         self.total_bytes_moved: int = 0
-        self._staged: dict[str, _StagedProj] = {}
 
-        base = driver.main_ram_base
-        cursor = base
-        pending_writes: list[tuple[int, bytes]] = []
-        max_k_pad = 0
-        max_n_rows = 0
-
-        for l_idx, layer in enumerate(model.layers):
-            for proj_name in PROJ_NAMES:
-                proj: PackedTernaryTensor = getattr(layer, proj_name)
-                w_bytes = np.ascontiguousarray(proj.packed_trits, dtype=np.uint8).tobytes()
-                s_bytes = np.ascontiguousarray(proj.scales, dtype="<u2").tobytes()
-                w_addr = cursor
-                cursor = _align16(cursor + len(w_bytes))
-                s_addr = cursor
-                cursor = _align16(cursor + len(s_bytes))
-                pending_writes.append((w_addr, w_bytes))
-                pending_writes.append((s_addr, s_bytes))
-                self._staged[f"layers.{l_idx}.{proj_name}"] = _StagedProj(w_addr, s_addr, proj)
-
-                n_groups = (proj.n_cols + proj.group_size - 1) // proj.group_size
-                max_k_pad = max(max_k_pad, n_groups * proj.group_size)
-                max_n_rows = max(max_n_rows, proj.n_rows)
-
-        self.act_addr = cursor
-        cursor = _align16(cursor + max_k_pad)
-        self.out_addr = cursor
-        cursor = _align16(cursor + max_n_rows * 4)
-
-        needed = cursor - base
-        if needed > driver.main_ram_size:
-            raise ValueError(
-                f"[setun.runtime.m0_runner] M0 arena ({needed} B) exceeds "
-                f"main_ram_size ({driver.main_ram_size} B)."
-            )
-
-        for addr, payload in pending_writes:
-            driver.dma_write(addr, payload)
+        self.weight_load_report: WeightLoadReport = stage_m0_model_to_ddr(
+            model,
+            driver,
+            verify=verify_weights,
+            container_crc=container_crc,
+        )
+        self._staged: dict[str, StagedProjection] = self.weight_load_report.projections
+        self.act_addr: int = self.weight_load_report.act_addr
+        self.out_addr: int = self.weight_load_report.out_addr
 
     def _linear_hw(self, key: str, x: np.ndarray, weight_unit_scale: float) -> np.ndarray:
         slot = self._staged[key]
@@ -366,14 +338,28 @@ def run_m0_greedy(
     clk_freq_hz: float | None = None,
     rand_reset_seed: int | None = None,
     ram_wait_jitter_seed: int = 0,
+    board_uri: str | None = None,
+    csr_json: Path | str | None = None,
+    verify_weights: bool | None = None,
     on_token: Callable[[int], None] | None = None,
     trace_hook: TraceHook | None = None,
 ) -> tuple[list[int], np.ndarray, np.ndarray, HybridDecodeSummary]:
     """Open `backend`, stage M0 weights once, and run greedy hybrid token generation."""
+    do_verify = (backend == "board") if verify_weights is None else bool(verify_weights)
     with open_m0_backend(
-        model, backend, rand_reset_seed=rand_reset_seed, ram_wait_jitter_seed=ram_wait_jitter_seed
+        model,
+        backend,
+        rand_reset_seed=rand_reset_seed,
+        ram_wait_jitter_seed=ram_wait_jitter_seed,
+        board_uri=board_uri,
+        csr_json=csr_json,
     ) as drv:
-        runner = HybridM0Runner(model, drv, clk_freq_hz=clk_freq_hz)
+        runner = HybridM0Runner(
+            model,
+            drv,
+            clk_freq_hz=clk_freq_hz,
+            verify_weights=do_verify,
+        )
         return runner.generate_greedy(
             prompt_tokens=prompt_tokens,
             max_new_tokens=max_new_tokens,

@@ -57,10 +57,10 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
 **Goal:** Synthesize, place-and-route, and run M0 bit-exact on a real DDR-equipped FPGA board at ≥ 100 MHz (**Gate 6**).
 
 - [x] `6.1` Candidate board selection (`ADR-007`, evaluate Lattice ECP5-85F / LambdaConcept ECPIX-5 512MB via open yosys+nextpnr flow vs. Altera Cyclone V / Terasic DE10-Nano 1GB via Quartus Lite + ARM HPS AXI bridge)
-- [ ] `6.2` Board target & `make fpga-build`
-- [ ] `6.3` Fit & timing closure (≥ 100 MHz measured `nextpnr` / vendor STA, zero negative slack)
-- [ ] `6.4` `.ttape` weight loader to board DDR (Etherbone / SD)
-- [ ] `3.3b` `AccelDriver` board backend (`setun/runtime/`, wired into `setun run --backend board`)
+- [x] `6.2` Board target & `make fpga-build`
+- [x] `6.3` Fit & timing closure (≥ 100 MHz measured `nextpnr` / vendor STA, zero negative slack)
+- [x] `6.4` `.ttape` weight loader to board DDR (Etherbone / UARTBone / SD with header + payload FNV-1a verification & MB/s telemetry)
+- [x] `3.3b` `AccelDriver` board backend (`setun/runtime/`, zero-migen UDP/TCP Etherbone & UARTBone wired into `setun run --backend board`)
 - [ ] `6.5` Run M0 on real hardware (`setun run m0.ttape --backend board --tokens 16` bit-exact vs. `--backend ref` + 256-token continuous DDR burst stability soak)
 - [ ] `6.6` First real tok/s, MB/s, and wall-plug power measurements
 - [ ] `6.8` Public hardware showcase & traction release (`docs/results.md` + `README.md` showcase with measured `tok/s`, `MB/s`, LUT/BRAM/0-DSP utilization, and board bring-up photo on ECPIX-5 or DE10-Nano running bit-exact; share with LiteX Discord/mailing list, `r/FPGA`, and Hacker News)
@@ -71,7 +71,17 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
 
 *(Boundary invariant: `setun` consumes strictly `.ttape` containers from `TernaryTape.jl` and never implements GGUF parsers, host language compilers, or HTTP/OpenAI model servers.)*
 
-- **Track A — Real Dense Model (`M1`) on DDR Board (Gate 1 & Gate 7 / v0.1 Demo):** Add standalone converter in `setun/scripts/hf_bitnet_to_ttape.py` (packing native 1.58-bit checkpoints into frozen `TTAPE v1.0` without modifying `third_party/TernaryTape`); `1.4` (`RMSNorm`/`SubLN`, `RoPE`, `SwiGLU` + `ReLU²`, dynamic `int8` absmax, and `Softmax` in `setun/ref/`), `1.5b` (`M1` golden oracle + perplexity gate), `1.7`, `1.8`, `7.1`–`7.6` (extending `setun run` with `--prompt` + `--tokenizer` for live terminal text generation).
+- **Track A — Real Dense Model (`M1`) on DDR Board (Gate 1 & Gate 7 / v0.1 Demo):**
+  - [ ] `1.1` & `7.1` `M1` checkpoint selection (`ADR-006`), DDR memory budget (`≤ 512 MB` ECPIX-5 / `1 GB` DE10-Nano), and standalone converter `scripts/hf_bitnet_to_ttape.py` (packing native 1.58-bit checkpoints into frozen `TTAPE v1.0` without modifying `third_party/TernaryTape`)
+  - [ ] `1.2` `M1` reference runtime baseline (`docs/baselines.md` with exact commit hashes, `tok/s`, and RAM)
+  - [ ] `1.4` `M1` numerics spec & reference ops (`docs/NUMERICS.md` + `setun/ref/ops.py`: `RMSNorm`/`SubLN`, `RoPE`, `SwiGLU` + `ReLU²`, dynamic per-token `int8` absmax, `Softmax`, greedy `argmax`)
+  - [ ] `1.5b` Golden integer `M1` decoder in NumPy (`setun/ref/`: embeddings, norms, QK-norm, `RoPE`, GQA + KV cache, FFN, head, per-op trace hooks + perplexity gate)
+  - [ ] `1.7` Golden per-op vector exporter (`tests/vectors/` with SHA-256 manifest, `< 20 MB` committed)
+  - [ ] `1.8` Activation-precision study on `M1` (`int8` per-token vs. dynamic `int8` vs. `FP16` passthrough; record `ADR-002`)
+  - [ ] `7.2` Hybrid `M1` runner (`GEMV` on `TernaryAccel`, non-linear ops on host) & layer-by-layer `setun diff` parity (`ref` / `sim` / `board`)
+  - [ ] `7.4` Live terminal text generation (`setun run --prompt --tokenizer`, 5 prompts × 64 greedy tokens bit-exact vs. `1.5b` golden)
+  - [ ] `7.3` DDR memory-system tuning (`≥ 70%` theoretical DDR bandwidth sustained during tile streaming)
+  - [ ] `7.5` & `7.6` Silicon 1-hour stability soak, hardware perplexity parity, and `tok/s` vs. roofline bandwidth report
 - **Track B — Full Decoder on Chip with Command Sequencer (Gate 4):** `4.1`–`4.8`, `4.10`, `4.11`.
 - **Track C — Hardware Command-Schedule Emitter `setun pack-schedule | inspect` (Gate 5):** Lower `.ttape` layer graphs into static DMA/command-sequencer descriptor tables (`5.1`–`5.8`; strictly hardware descriptor packing, not a general host compiler).
 - **Track D — Minimal Board Driver & Hardware CLI (`setun run | bench`):** Thin UART/DMA/Etherbone driver in `setun/runtime/`, `--schedule` fast-path execution in `setun run`, and cycle/throughput/power measurement harness (`8.1`, `8.3`; zero HTTP/serving stack).

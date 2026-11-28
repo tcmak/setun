@@ -16,6 +16,10 @@ from migen.fhdl.structure import wrap
 from targets.de10nano import SetunDE10NanoSoC
 from targets.ecpix5 import SetunECPIX5SoC
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+REPORTS_DIR = REPO_ROOT / "reports"
+ARCHIVE_ROOT = REPO_ROOT / "build" / "fpga" / "archive"
+
 
 def _write_cyclonev_yosys_shims(gw: Path, soc: SetunDE10NanoSoC) -> Path:
     pll_params: list[str] = []
@@ -321,8 +325,9 @@ def build_board(
     payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
     (out / "utilization.json").write_text(payload, "utf-8")
     if archive:
-        Path(f"reports/fpga_{board}.json").write_text(payload, "utf-8")
-        arch = Path(f"build/fpga/archive/{board}")
+        REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        (REPORTS_DIR / f"fpga_{board}.json").write_text(payload, "utf-8")
+        arch = ARCHIVE_ROOT / board
         arch.mkdir(parents=True, exist_ok=True)
         (arch / "utilization.json").write_text(payload, "utf-8")
         if board == "ecpix5":
@@ -331,7 +336,7 @@ def build_board(
     return report
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Setun Reproducible FPGA Build (Tasks 6.2 & 6.3)")
     p.add_argument("--board", choices=("ecpix5", "de10nano"), default="ecpix5")
     p.add_argument("--output-dir", type=str, default=None)
@@ -344,7 +349,7 @@ def main() -> None:
     p.add_argument("--strict-timing", action="store_true")
     p.add_argument("--with-etherbone", action="store_true")
     p.add_argument("--archive", action="store_true")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     rep = build_board(
         board=args.board,
         output_dir=args.output_dir,

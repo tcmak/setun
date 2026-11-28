@@ -122,3 +122,163 @@ def test_build_board_de10nano_reproducible_utilization(tmp_path: Path) -> None:
     )
     assert json.dumps(r1, sort_keys=True) == json.dumps(r2, sort_keys=True)
     assert r1["aluts"] > 0 and r1["dsps"] == 0
+
+
+def test_fpga_build_mocked_flows_guards_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fast mocked unit tests covering build_board (ECP5 + CycloneV), guards, and CLI main()."""
+    import scripts.fpga_build as fb
+
+    # 1. _resolve_tool missing binary & _extract_critical_path branches
+    monkeypatch.setattr(fb.shutil, "which", lambda _name: None)
+    with pytest.raises(RuntimeError, match="missing required executable"):
+        fb._resolve_tool(("nonexistent_tool_xyz",))
+    monkeypatch.undo()
+
+    sample_log = "\n".join(
+        [
+            "Info: routing...",
+            "Info: Critical path report for clock '$glbnet$sys_clk':",
+            "Info:   logic 0.14 ns",
+            "Info: Max frequency for clock '$glbnet$sys_clk': 101.42 MHz (PASS at 100.00 MHz)",
+            "Info: Max frequency for clock '$glbnet$init_clk': 379.08 MHz (PASS at 25.00 MHz)",
+        ]
+    )
+    crit = fb._extract_critical_path(sample_log)
+    assert len(crit) == 4 and "101.42 MHz" in crit[2] and "379.08 MHz" in crit[3]
+
+    # 2. 0-DSP violation guards & fallback clock selection in utilization helpers
+    with pytest.raises(RuntimeError, match="0-DSP invariant violated"):
+        compute_ecp5_utilization_report(
+            pnr_data={
+                "utilization": {"MULT18X18D": {"used": 2, "available": 156}},
+                "fmax": {"sys_clk": {"achieved": 105.0, "constraint": 100.0}},
+            },
+            target_mhz=100.0,
+            seed=1,
+            nodsp=True,
+            bitstream_sha256="00" * 32,
+            critical_path_lines=[],
+        )
+    fallback_rep = compute_ecp5_utilization_report(
+        pnr_data={
+            "utilization": {},
+            "fmax": {"other_clk": {"achieved": 110.0, "constraint": 50.0}},
+        },
+        target_mhz=100.0,
+        seed=1,
+        nodsp=True,
+        bitstream_sha256="11" * 32,
+        critical_path_lines=[],
+    )
+    assert fallback_rep["lut4"] == 0 and fallback_rep["sys_fmax_mhz"] == 110.0
+
+    with pytest.raises(RuntimeError, match="Cyclone V 0-DSP invariant violated"):
+        compute_de10nano_utilization_report(
+            {"design": {"num_cells_by_type": {"MISTRAL_DSP": 1}}}, target_mhz=100.0, nodsp=True
+        )
+
+    # 3. Mocked ecpix5 (with_etherbone=True, archive=True) & de10nano builds + main(argv)
+    rep_dir = tmp_path / "reports"
+    rep_dir.mkdir()
+    arch_dir = tmp_path / "archive"
+    monkeypatch.setattr(fb, "REPORTS_DIR", rep_dir)
+    monkeypatch.setattr(fb, "ARCHIVE_ROOT", arch_dir)
+    monkeypatch.setattr(fb.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    pnr_rc = 0
+
+    def _fake_run(cmd: list[str], **kwargs: object):
+        cwd = Path(str(kwargs["cwd"]))
+        exe = Path(cmd[0]).name
+        if "yosys" in exe:
+            if "stat.json" in " ".join(cmd):
+                (cwd / "stat.json").write_text(
+                    json.dumps(
+                        {
+                            "design": {
+                                "num_cells_by_type": {
+                                    "MISTRAL_ALUT4": 500,
+                                    "MISTRAL_FF": 200,
+                                    "MISTRAL_M10K": 8,
+                                }
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "nextpnr" in exe:
+            (cwd / "pnr_report.json").write_text(
+                json.dumps(
+                    {
+                        "utilization": {
+                            "TRELLIS_COMB": {"used": 1200, "available": 83640},
+                            "TRELLIS_FF": {"used": 600, "available": 83640},
+                            "DP16KD": {"used": 10, "available": 208},
+                            "MULT18X18D": {"used": 0, "available": 156},
+                        },
+                        "fmax": {"$glbnet$sys_clk": {"achieved": 102.5, "constraint": 100.0}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, pnr_rc, sample_log, "")
+        if "ecppack" in exe:
+            bit_name = cmd[cmd.index("--bit") + 1]
+            (cwd / bit_name).write_bytes(b"FAKEBITSTREAM")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, **kwargs)
+
+    import subprocess
+
+    real_run = subprocess.run
+    monkeypatch.setattr(fb.subprocess, "run", _fake_run)
+
+    fb.main(
+        [
+            "--board",
+            "ecpix5",
+            "--output-dir",
+            str(tmp_path / "ecp_out"),
+            "--rows",
+            "1",
+            "--lanes",
+            "16",
+            "--group-size",
+            "16",
+            "--with-etherbone",
+            "--archive",
+        ]
+    )
+    assert "102.5" in capsys.readouterr().out
+    assert (rep_dir / "fpga_ecpix5.json").exists()
+    assert (arch_dir / "ecpix5" / "pnr_report.json").exists()
+
+    rep_de10 = build_board(
+        board="de10nano",
+        output_dir=tmp_path / "de10_out",
+        rows=1,
+        lanes=16,
+        group_size=16,
+        max_k=32,
+        max_rows=16,
+        archive=True,
+    )
+    assert rep_de10["m10k"] == 8 and (rep_dir / "fpga_de10nano.json").exists()
+
+    with pytest.raises(ValueError, match="unsupported board"):
+        build_board(board="invalid_board", output_dir=tmp_path / "bad")
+
+    pnr_rc = 2
+    with pytest.raises(RuntimeError):
+        build_board(
+            board="ecpix5",
+            output_dir=tmp_path / "ecp_fail",
+            rows=1,
+            lanes=16,
+            group_size=16,
+            max_k=32,
+            max_rows=16,
+        )
