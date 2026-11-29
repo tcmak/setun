@@ -74,8 +74,8 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
 - **Track A — Real Dense Model (`M1`) on DDR Board (Gate 1 & Gate 7 / v0.1 Demo):**
   - [x] `1.1` & `7.1` `M1` checkpoint selection (`ADR-006`), DDR memory budget (`≤ 512 MB` ECPIX-5 / `1 GB` DE10-Nano), and standalone converter `scripts/hf_bitnet_to_ttape.py` (packing native 1.58-bit checkpoints into frozen `TTAPE v1.0` without modifying `third_party/TernaryTape`)
   - [ ] `1.2` `M1` reference runtime baseline (`docs/baselines.md` with exact commit hashes, `tok/s`, and RAM)
-  - [ ] `1.4` `M1` numerics spec & reference ops (`docs/NUMERICS.md` + `setun/ref/ops.py`: `RMSNorm`/`SubLN`, `RoPE`, `SwiGLU` + `ReLU²`, dynamic per-token `int8` absmax, `Softmax`, greedy `argmax`)
-  - [ ] `1.5b` Golden integer `M1` decoder in NumPy (`setun/ref/`: embeddings, norms, QK-norm, `RoPE`, GQA + KV cache, FFN, head, per-op trace hooks + perplexity gate)
+  - [x] `1.4` `M1` numerics spec & reference ops (`docs/NUMERICS.md` + `setun/ref/ops.py`: `RMSNorm`/`SubLN`, `RoPE`, `SwiGLU` + `ReLU²`, dynamic per-token `int8` absmax, `Softmax`, greedy `argmax`)
+  - [x] `1.5b` Golden integer `M1` decoder in NumPy (`setun/ref/`: embeddings, norms, QK-norm, `RoPE`, GQA + KV cache, FFN, head, per-op trace hooks + perplexity gate)
   - [ ] `1.7` Golden per-op vector exporter (`tests/vectors/` with SHA-256 manifest, `< 20 MB` committed)
   - [ ] `1.8` Activation-precision study on `M1` (`int8` per-token vs. dynamic `int8` vs. `FP16` passthrough; record `ADR-002`)
   - [ ] `7.2` Hybrid `M1` runner (`GEMV` on `TernaryAccel`, non-linear ops on host) & layer-by-layer `setun diff` parity (`ref` / `sim` / `board`)
