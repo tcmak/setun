@@ -1,0 +1,146 @@
+{
+  "cases": {
+    "ffn_activations": [
+      "ffn_activations.npz",
+      "ffn_activations_swiglu.hex"
+    ],
+    "m0_decode_step": [
+      "m0_decode_step.npz",
+      "m0_decode_step_logits.hex"
+    ],
+    "quantize_dynamic_int8": [
+      "quantize_dynamic_int8.npz",
+      "quantize_dynamic_int8_out.hex"
+    ],
+    "requantize_int8": [
+      "requantize_int8.npz",
+      "requantize_int8_out.hex"
+    ],
+    "rmsnorm_subln": [
+      "rmsnorm_subln.npz",
+      "rmsnorm_subln_q16.hex"
+    ],
+    "rope_tables": [
+      "rope_tables.npz",
+      "rope_tables_cos_q15.hex"
+    ],
+    "softmax_argmax": [
+      "softmax_argmax.npz",
+      "softmax_argmax_q16.hex"
+    ],
+    "ternary_dot": [
+      "ternary_dot.npz",
+      "ternary_dot_act.hex",
+      "ternary_dot_out.hex",
+      "ternary_dot_trits.hex"
+    ],
+    "tile_gemv_aligned": [
+      "tile_gemv_aligned.npz",
+      "tile_gemv_aligned_out.hex",
+      "tile_gemv_aligned_trits.hex"
+    ],
+    "tile_gemv_ragged": [
+      "tile_gemv_ragged.npz",
+      "tile_gemv_ragged_out.hex"
+    ]
+  },
+  "files": {
+    "ffn_activations.npz": {
+      "bytes": 1936,
+      "sha256": "93c73927bb68199719fe909987a86068a484c5a92f09ecde0a6d6f11b9693ca3"
+    },
+    "ffn_activations_swiglu.hex": {
+      "bytes": 576,
+      "sha256": "c080f355979268d7d1baec23b522b82300b144c67cca1ce03241e700e81479ba"
+    },
+    "m0_decode_step.npz": {
+      "bytes": 1762,
+      "sha256": "9530d75a6a286120a2b1c29a182d3e9f107577a6ecfa9783a1f7f02c58c92700"
+    },
+    "m0_decode_step_logits.hex": {
+      "bytes": 2304,
+      "sha256": "9556ea6cacb31f0c5586a04bce69c91dcb85a7dde7fcab7cc49c2b713c1f3fbc"
+    },
+    "quantize_dynamic_int8.npz": {
+      "bytes": 1014,
+      "sha256": "0180500b5b2603647403f6a943b5f03306d5459be961bac424196ece75c1d54e"
+    },
+    "quantize_dynamic_int8_out.hex": {
+      "bytes": 192,
+      "sha256": "8a90745a3aaaa5c7141030fbe39de235661eb7442d61343f9120551b4655a84f"
+    },
+    "requantize_int8.npz": {
+      "bytes": 790,
+      "sha256": "4a1e299082a86683f77d94c082dae4810296eb3babef260040aff61db0b92e3d"
+    },
+    "requantize_int8_out.hex": {
+      "bytes": 27,
+      "sha256": "27c1c63ce711e54b066d885d7fc89afba46618790a326b5485deb7f8e9f3267e"
+    },
+    "rmsnorm_subln.npz": {
+      "bytes": 4248,
+      "sha256": "300ffcbf700937b62ebff630180e3b77b9d3a7f0148a100868334270d5574135"
+    },
+    "rmsnorm_subln_q16.hex": {
+      "bytes": 2304,
+      "sha256": "82169882c6f88e1780c631af3c087cd8a30586b29f79b29d0b8689c9ef78f7b1"
+    },
+    "rope_tables.npz": {
+      "bytes": 1940,
+      "sha256": "f92afb38b8d121d2d3e57b037315b5b71476f52ae106641a5aa988793bc5d067"
+    },
+    "rope_tables_cos_q15.hex": {
+      "bytes": 640,
+      "sha256": "f6e062952ccbfd94a5f298c9cbd46735216400b5b8ab8524c7e99195d6fb8780"
+    },
+    "softmax_argmax.npz": {
+      "bytes": 1722,
+      "sha256": "b06a3db88c1a1301c99b07b9ac064c226f2d808f7c7ad857a8528de7915db21f"
+    },
+    "softmax_argmax_q16.hex": {
+      "bytes": 576,
+      "sha256": "63d4c5cc3dfcc09280e2dda020f0412d979b8e96ab3faf39e40713e928c71ea9"
+    },
+    "ternary_dot.npz": {
+      "bytes": 1758,
+      "sha256": "eeb36dbe65067110ca225f56b1d06dc094e4577b6e73c72e8230748e1158c4fe"
+    },
+    "ternary_dot_act.hex": {
+      "bytes": 1536,
+      "sha256": "41160bdd1fa93f8b14118b87df16b74e7d005656d20975a9398a575dce509308"
+    },
+    "ternary_dot_out.hex": {
+      "bytes": 72,
+      "sha256": "bd0d71a24d05b098f2d7f0154eea8fbca41a78af8af8fa1b46b54d9051bb489d"
+    },
+    "ternary_dot_trits.hex": {
+      "bytes": 384,
+      "sha256": "6784549380541848f77bf82f2552361d5b9ea834ee71ede9e46c6a88a0bc59f6"
+    },
+    "tile_gemv_aligned.npz": {
+      "bytes": 2146,
+      "sha256": "905705a2d09abd4b9a1ef387491f03d5e7acdd2765309dd4141536fe20fb2a96"
+    },
+    "tile_gemv_aligned_out.hex": {
+      "bytes": 72,
+      "sha256": "bdae7a14061f931e6cdcaa86b17084be071360984ec3f26a2f6ba63bc17f1fab"
+    },
+    "tile_gemv_aligned_trits.hex": {
+      "bytes": 768,
+      "sha256": "0d7d7b9ab2cb11847db715741f8852e4c741248e603c127e774ef003db82a9fe"
+    },
+    "tile_gemv_ragged.npz": {
+      "bytes": 2726,
+      "sha256": "8704e54b2da6909775c10e8bb050b798246172282109bfff806260a95597f8cd"
+    },
+    "tile_gemv_ragged_out.hex": {
+      "bytes": 63,
+      "sha256": "fb69cb2b3ee4e76347c98a14e164693c5e80c6a5cb7cc29cb5cfc70ba7de80db"
+    }
+  },
+  "max_committed_bytes": 20971520,
+  "preset": "ci",
+  "schema": "setun-vectors-v1",
+  "seed": 1958,
+  "total_bytes": 29556
+}

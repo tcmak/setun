@@ -271,3 +271,197 @@ def requantize_vec_int8(
         out_q[idx] = q
         out_sat[idx] = sat
     return out_q, out_sat
+
+
+def quantize_dynamic_int8(
+    x: np.ndarray,
+    *,
+    symmetric: bool = True,
+) -> tuple[np.ndarray, float]:
+    """Quantize a non-empty float tensor to per-tensor/token int8 absmax + float32 scale."""
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.size == 0:
+        raise ValueError("[setun/ref/ops.py:quantize_dynamic_int8] expected non-empty array.")
+    max_abs = float(np.max(np.abs(arr)))
+    if max_abs == 0.0:
+        return np.zeros(arr.shape, dtype=np.int8), 0.0
+    if symmetric:
+        scale = max_abs / 127.0
+        q = np.clip(np.rint(arr / scale), -127.0, 127.0).astype(np.int8)
+    else:
+        scale = max_abs / 128.0
+        q = np.clip(np.rint(arr / scale), -128.0, 127.0).astype(np.int8)
+    return q, float(scale)
+
+
+def dequantize_int8(x_q: np.ndarray, scale: float) -> np.ndarray:
+    """Dequantize signed int8 activations back to float32 given per-token scale."""
+    return (np.asarray(x_q, dtype=np.float32) * np.float32(scale)).astype(np.float32)
+
+
+def _rsqrt_q16_nr(ms: np.ndarray) -> np.ndarray:
+    """Range-reduced 256-entry Q16 LUT seed + 1-step Newton-Raphson rsqrt approximation."""
+    mant, exp2 = np.frexp(ms.astype(np.float64))
+    odd = (exp2 & 1) != 0
+    m_even = np.where(odd, mant * 2.0, mant)
+    e_even = np.where(odd, exp2 - 1, exp2)
+    # Map m_even in [0.5, 2.0) onto 256 uniform bins
+    idx = np.clip(np.floor((m_even - 0.5) * (256.0 / 1.5)), 0.0, 255.0).astype(np.int32)
+    m_center = 0.5 + (idx.astype(np.float64) + 0.5) * (1.5 / 256.0)
+    y0_q16 = np.rint((1.0 / np.sqrt(m_center)) * 65536.0) / 65536.0
+    y1 = y0_q16 * (1.5 - 0.5 * m_even * y0_q16 * y0_q16)
+    return np.ldexp(y1, -(e_even // 2)).astype(np.float32)
+
+
+def rmsnorm_ref(
+    x: np.ndarray,
+    weight: np.ndarray,
+    eps: float = 1e-5,
+    *,
+    mode: str = "fp32",
+) -> np.ndarray:
+    """Reference RMSNorm over the last axis (`fp32` exact or `q16_nr` LUT+Newton-Raphson)."""
+    if eps <= 0.0:
+        raise ValueError(f"[setun/ref/ops.py:rmsnorm_ref] eps must be > 0, got {eps}.")
+    if mode not in ("fp32", "q16_nr"):
+        raise ValueError(
+            f"[setun/ref/ops.py:rmsnorm_ref] unsupported mode {mode!r}: expected 'fp32'|'q16_nr'."
+        )
+    arr = np.asarray(x, dtype=np.float32)
+    w = np.asarray(weight, dtype=np.float32)
+    ms = np.mean(arr * arr, axis=-1, keepdims=True) + np.float32(eps)
+    inv_rms = (1.0 / np.sqrt(ms)).astype(np.float32) if mode == "fp32" else _rsqrt_q16_nr(ms)
+    return (arr * inv_rms * w).astype(np.float32)
+
+
+def subln_ref(
+    x: np.ndarray,
+    weight: np.ndarray,
+    eps: float = 1e-5,
+    *,
+    mode: str = "fp32",
+) -> np.ndarray:
+    """BitNet 1.58-bit SubLN (inner-attention / inner-FFN RMSNorm before o_proj / down_proj)."""
+    return rmsnorm_ref(x, weight, eps=eps, mode=mode)
+
+
+def build_rope_cache(
+    max_seq_len: int,
+    head_dim: int,
+    theta: float = 10000.0,
+    *,
+    dtype: str = "fp32",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Precompute half-dim RoPE (cos, sin) tables in 'fp32' or signed 'q15' int16."""
+    if head_dim < 2 or (head_dim % 2) != 0:
+        raise ValueError(
+            f"[setun/ref/ops.py:build_rope_cache] head_dim must be positive & even, got {head_dim}."
+        )
+    if dtype not in ("fp32", "q15"):
+        raise ValueError(
+            f"[setun/ref/ops.py:build_rope_cache] dtype must be 'fp32' or 'q15', got {dtype!r}."
+        )
+    half = head_dim // 2
+    inv_freq = 1.0 / (theta ** (np.arange(0, half, dtype=np.float64) * 2.0 / float(head_dim)))
+    angles = np.outer(np.arange(max_seq_len, dtype=np.float64), inv_freq)
+    c = np.cos(angles)
+    s = np.sin(angles)
+    if dtype == "fp32":
+        return c.astype(np.float32), s.astype(np.float32)
+    c_q15 = np.clip(np.rint(c * 32767.0), -32767.0, 32767.0).astype(np.int16)
+    s_q15 = np.clip(np.rint(s * 32767.0), -32767.0, 32767.0).astype(np.int16)
+    return c_q15, s_q15
+
+
+def apply_rope_ref(
+    x: np.ndarray,
+    cos: np.ndarray,
+    sin: np.ndarray,
+    pos: int,
+) -> np.ndarray:
+    """Apply half-split rotary embedding at token position `pos` using fp32 or q15 tables."""
+    if not (0 <= pos < cos.shape[0]):
+        raise ValueError(
+            f"[setun/ref/ops.py:apply_rope_ref] pos={pos} out of bounds [0, {cos.shape[0]})."
+        )
+    arr = np.asarray(x, dtype=np.float32)
+    half = arr.shape[-1] // 2
+    c_row = (
+        cos[pos].astype(np.float32) / 32767.0
+        if cos.dtype == np.int16
+        else cos[pos].astype(np.float32)
+    )
+    s_row = (
+        sin[pos].astype(np.float32) / 32767.0
+        if sin.dtype == np.int16
+        else sin[pos].astype(np.float32)
+    )
+    x1 = arr[..., :half]
+    x2 = arr[..., half:]
+    return np.concatenate([x1 * c_row - x2 * s_row, x2 * c_row + x1 * s_row], axis=-1).astype(
+        np.float32
+    )
+
+
+def silu_ref(x: np.ndarray) -> np.ndarray:
+    """Outlier-safe SiLU (`x * sigmoid(x)`) without overflow on large negative activations."""
+    arr = np.asarray(x, dtype=np.float32)
+    pos = arr >= 0.0
+    z_pos = np.where(pos, arr, 0.0)
+    z_neg = np.where(pos, 0.0, arr)
+    exp_neg = np.exp(-z_pos)
+    exp_pos = np.exp(z_neg)
+    sig = np.where(pos, 1.0 / (1.0 + exp_neg), exp_pos / (1.0 + exp_pos))
+    return (arr * sig).astype(np.float32)
+
+
+def swiglu_ref(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
+    """SwiGLU FFN activation (`silu(gate) * up`) used by BitNet-700M, Falcon-E, and Bonsai."""
+    return (silu_ref(gate) * np.asarray(up, dtype=np.float32)).astype(np.float32)
+
+
+def relu2_ref(x: np.ndarray) -> np.ndarray:
+    """Squared ReLU (`max(x, 0)^2`) used by Microsoft bitnet-b1.58-2B-4T."""
+    r = np.maximum(np.asarray(x, dtype=np.float32), 0.0)
+    return (r * r).astype(np.float32)
+
+
+def relu2_glu_ref(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
+    """Gated Squared-ReLU (`relu2(gate) * up`) FFN activation."""
+    return (relu2_ref(gate) * np.asarray(up, dtype=np.float32)).astype(np.float32)
+
+
+def softmax_ref(
+    logits: np.ndarray,
+    *,
+    axis: int = -1,
+    mode: str = "fp32",
+) -> np.ndarray:
+    """Max-subtracted Softmax in exact 'fp32' or base-2 polynomial 'fixed_q16'."""
+    if mode not in ("fp32", "fixed_q16"):
+        raise ValueError(
+            f"[setun/ref/ops.py:softmax_ref] unsupported mode {mode!r}: 'fp32'|'fixed_q16'."
+        )
+    arr = np.asarray(logits, dtype=np.float32)
+    z = arr - np.max(arr, axis=axis, keepdims=True)
+    if mode == "fp32":
+        e = np.exp(z)
+        return (e / np.sum(e, axis=axis, keepdims=True)).astype(np.float32)
+    # fixed_q16: e^z = 2^(z * log2(e)) with cubic 2^f on f in [0, 1) quantized to Q16
+    u = np.clip(z.astype(np.float64) * 1.4426950408889634, -16.0, 0.0)
+    k_floor = np.floor(u)
+    f = u - k_floor
+    p2 = 1.0 + f * (0.69314718 + f * (0.24022651 + f * 0.05550411))
+    q_exp = np.rint(np.ldexp(p2, k_floor.astype(np.int32)) * 65536.0).astype(np.uint32)
+    denom = np.maximum(np.sum(q_exp, axis=axis, keepdims=True), 1).astype(np.float32)
+    return (q_exp.astype(np.float32) / denom).astype(np.float32)
+
+
+def greedy_argmax(logits: np.ndarray) -> int:
+    """Deterministic greedy token selection: lowest token ID strictly wins exact ties."""
+    arr = np.asarray(logits)
+    if arr.ndim != 1 or arr.size == 0:
+        raise ValueError(
+            f"[setun/ref/ops.py:greedy_argmax] expected non-empty 1D logits, got {arr.shape}."
+        )
+    return int(np.argmax(arr))

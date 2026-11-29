@@ -76,7 +76,7 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
   - [ ] `1.2` `M1` reference runtime baseline (`docs/baselines.md` with exact commit hashes, `tok/s`, and RAM)
   - [x] `1.4` `M1` numerics spec & reference ops (`docs/NUMERICS.md` + `setun/ref/ops.py`: `RMSNorm`/`SubLN`, `RoPE`, `SwiGLU` + `ReLU²`, dynamic per-token `int8` absmax, `Softmax`, greedy `argmax`)
   - [x] `1.5b` Golden integer `M1` decoder in NumPy (`setun/ref/`: embeddings, norms, QK-norm, `RoPE`, GQA + KV cache, FFN, head, per-op trace hooks + perplexity gate)
-  - [ ] `1.7` Golden per-op vector exporter (`tests/vectors/` with SHA-256 manifest, `< 20 MB` committed)
+  - [x] `1.7` Golden per-op vector exporter (`tests/vectors/` with SHA-256 manifest, `< 20 MB` committed)
   - [ ] `1.8` Activation-precision study on `M1` (`int8` per-token vs. dynamic `int8` vs. `FP16` passthrough; record `ADR-002`)
   - [ ] `7.2` Hybrid `M1` runner (`GEMV` on `TernaryAccel`, non-linear ops on host) & layer-by-layer `setun diff` parity (`ref` / `sim` / `board`)
   - [ ] `7.4` Live terminal text generation (`setun run --prompt --tokenizer`, 5 prompts × 64 greedy tokens bit-exact vs. `1.5b` golden)

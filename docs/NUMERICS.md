@@ -105,7 +105,7 @@ Round-half-up shift (shift = 4, rounding bias $= 1 \ll 3 = 8$): $$(-41400 + 8) \
 
 Given a signed 48-bit row result $r \in [-2^{47}, 2^{47}-1]$ emitted by `TernaryRow` or
 `TernaryTile.source`, an unsigned 16-bit requantization multiplier $m \in [0, 65535]$, a
-right-shift exponent $s \in [0, 62]$, and a 1-bit symmetry selector $	ext{sym} \in \{0, 1\}$:
+right-shift exponent $s \in [0, 62]$, and a 1-bit symmetry selector $\text{sym} \in \{0, 1\}$:
 
 1. **Zero-extended unsigned scale multiply (65-bit signed safe):**
    Cast $m$ to a 17-bit positive signed integer ($[0, 65535]$) and compute the exact product:
@@ -115,21 +115,34 @@ right-shift exponent $s \in [0, 62]$, and a 1-bit symmetry selector $	ext{sym} \
    Evaluate the rounding bias addition in **65-bit signed** arithmetic ($[-2^{64}, 2^{64}-1]$) so
    $p + 2^{s-1} < 2^{63} + 2^{61} < 2^{64}-1$ can never sign-overflow even at $r = +2^{47}-1$,
    $m = 65535$, $s = 62$:
-   $$u = egin{cases} p & 	ext{if } s = 0 \ (p + (1 \ll (s - 1))) \gg s & 	ext{if } 1 \le s \le 62 \end{cases}$$
-   *(Notice half-way ties $k + 0.5$ always round toward $+\infty$: $+0.5 	o +1$, $-0.5 	o 0$,
+   $$u = egin{cases} p & \text{if } s = 0 \ (p + (1 \ll (s - 1))) \gg s & \text{if } 1 \le s \le 62 \end{cases}$$
+   *(Notice half-way ties $k + 0.5$ always round toward $+\infty$: $+0.5 \to +1$, $-0.5 	o 0$,
    $-1.5 	o -1$, matching `round_shift_right` in §2.4.)*
 
 3. **Signed `int8` saturation & telemetry flag:**
-   Define the lower clamp bound $q_{\min} = -127$ if $	ext{sym} = 1$, else $-128$ (`ADR-002`
+   Define the lower clamp bound $q_{\min} = -127$ if $\text{sym} = 1$, else $-128$ (`ADR-002`
    default), and upper bound $q_{\max} = +127$:
-   $$y = \min(\max(u, q_{\min}), +127) \in 	ext{int8}$$
-   $$	ext{saturated} = \mathbb{I}[u < q_{\min} \;\lor\; u > +127] \in \{0, 1\}$$
+   $$y = \min(\max(u, q_{\min}), +127) \in \text{int8}$$
+   $$\text{saturated} = \mathbb{I}[u < q_{\min} \;\lor\; u > +127] \in \{0, 1\}$$
 
 4. **Hardware Pipeline (`II = 1`):**
    `setun/accelerators/requantize.py` (`Requantize`) registers the boundary between Stage 1
    ($48 	imes 16$ LUT multiply in default `-nodsp` mode) and Stage 2 (65-bit bias + shift +
    clamp) using a 2-stage valid/ready skid-safe pipeline, sustaining 1 row/cycle (`II = 1`) behind
    `TernaryTile`'s serialized output mux (`1` shared requantizer per $R$-row tile, `0` DSPs).
+
+## 5. Track A (`M1`) Non-Linear, Quantization & Sampling Operators (Task 1.4)
+
+Every non-linear and quantization stage between ternary GEMV launches is specified below and implemented in `setun/ref/ops.py`:
+
+| Operator | Reference Function (`setun/ref/ops.py`) | Precision / Representation | Key Invariants & Edge Cases |
+|---|---|---|---|
+| **Dynamic `int8` Absmax** | `quantize_dynamic_int8`, `dequantize_int8` | `int8` (`[-127, 127]` sym; `[-128, 127]` full) + `FP32` scale | Zero vector returns `(0, scale=0.0)` without `NaN`; max-abs ties preserve opposite signs. |
+| **`RMSNorm` & `SubLN`** | `rmsnorm_ref`, `subln_ref` | `FP32` residual stream; `fp32` or `q16_nr` (`256`-entry Q16 LUT + 1 NR step) `rsqrt` | `SubLN` normalizes inner attention (pre-`o_proj`) and inner FFN (pre-`down_proj`); relative `rsqrt` error `< 2e-5`. |
+| **`RoPE` Rotary Tables** | `build_rope_cache`, `apply_rope_ref` | `FP32` or signed `Q1.15` `int16` (`[-32767, 32767]`) | Half-split head pairing; `Q1.15` max table error `< 3.1e-5`, L2 norm preserved. |
+| **FFN (`SwiGLU` / `ReLU^2`)** | `silu_ref`, `swiglu_ref`, `relu2_ref`, `relu2_glu_ref` | `FP32` (`SwiGLU` for BitNet-700M/Falcon-E/Bonsai; `ReLU^2` for BitNet-2B) | Branch-split `sigmoid` avoids `exp(-x)` overflow on extreme negative outliers (`x = -1000`). |
+| **Attention `Softmax`** | `softmax_ref` | Max-subtracted `FP32` or `fixed_q16` (`2^{k+f}` cubic polynomial in `Q16`) | Shift-invariant (`z = x - max(x) <= 0`), max probability delta `< 2e-3` vs `FP32`. |
+| **Sampling (`argmax`)** | `greedy_argmax` | `FP32` head logits -> `int` token ID | Lowest token index strictly wins exact ties across `ref`, `sim`, and `board`. |
 
 ## 6. M0 Golden Integer vs. FP32 Reference Error Bound (Task 1.5)
 

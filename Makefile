@@ -1,4 +1,4 @@
-.PHONY: fpga-build doctor doctor-lock lint format test coverage coverage-full sim-smoke sim-m0 resource-report resource-check ci nightly
+.PHONY: fpga-build doctor doctor-lock lint format test coverage coverage-full sim-smoke sim-m0 resource-report resource-check ci nightly vectors
 
 PYTHON ?= python3
 PYTEST_PARALLEL ?= -n auto --dist loadfile
@@ -62,3 +62,7 @@ FPGA_BUILD_FLAGS ?=
 
 fpga-build:
 	$(PYTHON) -m scripts.fpga_build --board $(BOARD) --archive $(FPGA_BUILD_FLAGS)
+
+vectors:
+	$(PYTHON) -m scripts.export_vectors --out-dir tests/vectors --preset ci
+	$(PYTHON) -m scripts.export_vectors --out-dir tests/vectors --verify
