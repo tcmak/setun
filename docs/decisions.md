@@ -26,9 +26,11 @@ ADR-005: Control Plane
 Status: Provisional (Decide in Track B)
 Decision: Host-driven in Seasons 1–3; command sequencer in Track B.
 
-ADR-006: First Real Model and Reference Runtime
-Status: Provisional (Decide at start of Track A)
-Decision: Ternary Bonsai 1.7B + PrismML llama.cpp fork (fallback: BitNet b1.58 2B4T).
+ADR-006: First Real Model (`M1`) and Multi-Tier Board Compatibility Matrix (Tasks 1.1 & 7.1)
+Status: Accepted (2026-11-29)
+Decision:
+1. Default Cross-Board Benchmark Checkpoint (`M1`): `1bitLLM/bitnet_b1_58-large` (`700M`, MIT license, native 1.58-bit ternary `{-1, 0, +1}`, `L=24, d=1536, ffn=4096, V=32002`, RMSNorm + SubLN + SwiGLU). Its `TTAPE-grouped` (`G=128`) ternary DDR footprint is `174.12 MiB` in Track A hybrid mode and `314.76 MiB` in Track B full-on-chip mode (including FP16 embeddings + `ctx=1024` KV cache + `2 MiB` DMA buffers), fitting comfortably inside both `512 MiB` ECPIX-5 and `1,024 MiB` DE10-Nano DDR3 budgets while exercising genuine `0b00` zero-trit hardware paths (`ADR-013 <= 1B` gate).
+2. Supported Multi-Tier Model Family (`scripts/hf_bitnet_to_ttape.py`): Converter and runtime remain generic across open 1.58-bit/1-bit HF `safetensors` checkpoints without modifying frozen `third_party/TernaryTape` (`TTAPE v1.0`): `tiiuae/Falcon-E-1B-Base` (`1B`, Apache-2.0, fits `512 MiB` & `1 GiB`), `prism-ml/Bonsai-1.7B` (`1.7B` Qwen3 GQA+QK-norm, `359.00 MiB` hybrid fits `512 MiB` ECPIX-5 & `1 GiB` DE10-Nano), and `microsoft/bitnet-b1.58-2B-4T` (`2.4B`, MIT, `529.93 MiB` hybrid fits `1 GiB` DE10-Nano).
 
 ADR-007: FPGA Board Selection & Non-Xilinx Dual-Target Strategy (Task 6.1)
 Status: Accepted (2026-11-27)
