@@ -36,7 +36,7 @@ Default benchmark (`ADR-006`): **`1bitLLM/bitnet_b1_58-large`** (fits every `512
 
 | Model (`repo_id`) | Role | Layers | `d_model` | Heads (`Q/KV`) | `head_dim` | `ffn_dim` | `vocab` | `ctx` | Norm / Act / RoPE `theta` | Tied Emb | Encoding | License |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| [`1bitLLM/bitnet_b1_58-large`](https://huggingface.co/1bitLLM/bitnet_b1_58-large) | Primary M1 Benchmark (ADR-006) | 24 | 1536 | 16/16 | 96 | 4096 | 32,002 | 2048 | RMSNorm + SubLN / SwiGLU (SiLU) / `10000` | No | 1.58-bit ternary {-1, 0, +1} | `MIT` |
+| [`1bitLLM/bitnet_b1_58-large`](https://huggingface.co/1bitLLM/bitnet_b1_58-large) | Primary M1 Benchmark (ADR-006) | 24 | 1536 | 16/16 | 96 | 4096 | 32,002 | 2048 | RMSNorm + SubLN / SwiGLU (SiLU) / `10000` | Yes | 1.58-bit ternary {-1, 0, +1} | `MIT` |
 | [`tiiuae/Falcon-E-1B-Base`](https://huggingface.co/tiiuae/Falcon-E-1B-Base) | 1B Native Ternary Tier | 24 | 2048 | 16/16 | 128 | 5632 | 32,768 | 2048 | RMSNorm + SubLN / SwiGLU (SiLU) / `10000` | No | 1.58-bit ternary {-1, 0, +1} | `Apache-2.0` |
 | [`prism-ml/Bonsai-1.7B`](https://huggingface.co/prism-ml/Bonsai-1.7B) | 1.7B Qwen3 Hybrid Tier | 28 | 2048 | 16/8 | 128 | 6144 | 151,936 | 4096 | RMSNorm + QK-norm / SwiGLU (SiLU) / `1e+06` | Yes | 1-bit {-1, +1} (G=128 subset) | `Apache-2.0` |
 | [`microsoft/bitnet-b1.58-2B-4T`](https://huggingface.co/microsoft/bitnet-b1.58-2B-4T) | 2.4B 1-GiB Board Tier | 30 | 2560 | 20/5 | 128 | 6912 | 128,256 | 4096 | RMSNorm + SubLN / ReLU^2 (Squared ReLU) / `500000` | Yes | 1.58-bit ternary {-1, 0, +1} | `MIT` |
@@ -47,7 +47,7 @@ Default benchmark (`ADR-006`): **`1bitLLM/bitnet_b1_58-large`** (fits every `512
 
 | Model (`repo_id`) | Packed Trits (`MiB`) | `u16` Scales (`MiB`) | DMA Buffers (`MiB`) | **Track A Hybrid DDR (`MiB`)** | `ctx=1024` KV (`MiB`) | FP16 Emb (`MiB`) | **Track B Full DDR (`MiB`)** | `512 MiB` ECPIX-5 | `1,024 MiB` DE10-Nano |
 |---|---|---|---|---|---|---|---|---|---|
-| `1bitLLM/bitnet_b1_58-large` | 162.00 | 10.12 | 2.00 | **174.12** | 144.00 | 187.51 | **505.64** | Hybrid + Full | Hybrid + Full |
+| `1bitLLM/bitnet_b1_58-large` | 162.00 | 10.12 | 2.00 | **174.12** | 144.00 | 93.76 | **411.88** | Hybrid + Full | Hybrid + Full |
 | `tiiuae/Falcon-E-1B-Base` | 294.00 | 18.38 | 2.00 | **314.38** | 192.00 | 256.00 | **762.38** | Hybrid only | Hybrid + Full |
 | `prism-ml/Bonsai-1.7B` | 336.00 | 21.00 | 2.00 | **359.00** | 112.00 | 593.50 | **1064.50** | Hybrid only | Hybrid only |
 | `microsoft/bitnet-b1.58-2B-4T` | 496.88 | 31.05 | 2.00 | **529.93** | 75.00 | 626.25 | **1231.18** | Exceeds 512 MiB | Hybrid only |

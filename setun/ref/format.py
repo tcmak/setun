@@ -532,28 +532,40 @@ def _audit_ttape(
     w_off = 0
     for _l_idx, dim_in, dim_out in dense_layers:
         row_bytes = (dim_in + 3) // 4
-        total_lanes = row_bytes * 4
-        for _r in range(dim_out):
-            for c in range(total_lanes):
-                byte_idx = w_off + (c >> 2)
-                b = weights_buf[byte_idx]
-                code = (b >> ((c & 3) * 2)) & 0x03
-                if c < dim_in:
-                    if code == CODE_RESERVED:
-                        return (
-                            "TTAPE_ERR_RESERVED_TERNARY_CODE",
-                            f"section 0x0001 reserved code 0b11 at lane {c}",
-                            weights_base + byte_idx,
-                            None,
-                        )
-                elif code != CODE_ZERO:
+        mat = np.frombuffer(
+            weights_buf, dtype=np.uint8, count=dim_out * row_bytes, offset=w_off
+        ).reshape(dim_out, row_bytes)
+        bad = ((mat & (mat >> 1)) & 0x55) != 0
+        rem = dim_in & 3
+        if rem:
+            valid_mask = (1 << (2 * rem)) - 1
+            last = mat[:, -1]
+            last_v = last & valid_mask
+            bad[:, -1] = (((last_v & (last_v >> 1)) & 0x55) != 0) | (
+                (last & (~valid_mask & 0xFF)) != 0
+            )
+        if np.any(bad):
+            r_bad, col_bad = divmod(int(np.flatnonzero(bad)[0]), row_bytes)
+            byte_idx = w_off + r_bad * row_bytes + col_bad
+            b_val = int(mat[r_bad, col_bad])
+            for k in range(4):
+                c = col_bad * 4 + k
+                code = (b_val >> (2 * k)) & 0x03
+                if c < dim_in and code == CODE_RESERVED:
+                    return (
+                        "TTAPE_ERR_RESERVED_TERNARY_CODE",
+                        f"section 0x0001 reserved code 0b11 at lane {c}",
+                        weights_base + byte_idx,
+                        None,
+                    )
+                if c >= dim_in and code != CODE_ZERO:
                     return (
                         "TTAPE_ERR_NONZERO_PADDING",
                         f"section 0x0001 non-zero padding 0b{code:02b} at lane {c} >= {dim_in}",
                         weights_base + byte_idx,
                         None,
                     )
-            w_off += row_bytes
+        w_off += dim_out * row_bytes
 
     scale_exps: list[int] = []
     for s_idx in range(len(dense_layers)):

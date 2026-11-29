@@ -6,7 +6,7 @@ import json
 import math
 import struct
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -32,7 +32,7 @@ from setun.ref.ops import (
     softmax_ref,
     subln_ref,
     swiglu_ref,
-    tile_gemv,
+    tile_gemv_fast,
 )
 
 TraceHook = Callable[[str, np.ndarray], None]
@@ -94,6 +94,9 @@ class M1Model:
     layers: list[M1LayerWeights]
     rope_cos: np.ndarray
     rope_sin: np.ndarray
+    unpacked_cache: dict[tuple[int, str], tuple[np.ndarray, np.ndarray, int]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
 
 @dataclass
@@ -232,7 +235,22 @@ def load_m1_model(source: Path | str | bytes, *, rope_dtype: str = "fp32") -> M1
     return deserialize_m1_ttape(blob, rope_dtype=rope_dtype)
 
 
+def _get_unpacked(
+    cache: dict[tuple[int, str], tuple[np.ndarray, np.ndarray, int]],
+    layer_idx: int,
+    proj_name: str,
+    packed: PackedTernaryTensor,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    key = (layer_idx, proj_name)
+    entry = cache.get(key)
+    if entry is None:
+        entry = unpack_ternary_tensor(packed)
+        cache[key] = entry
+    return entry
+
+
 def _run_m1_linear(
+    cache: dict[tuple[int, str], tuple[np.ndarray, np.ndarray, int]],
     layer_idx: int,
     proj_name: str,
     packed: PackedTernaryTensor,
@@ -250,13 +268,22 @@ def _run_m1_linear(
         if gemv_fn is not None:
             acc = gemv_fn(layer_idx, proj_name, packed, x_q)
         else:
-            w, s_u16, shift = unpack_ternary_tensor(packed)
-            acc = tile_gemv(
+            w, s_u16, shift = _get_unpacked(cache, layer_idx, proj_name, packed)
+            acc = tile_gemv_fast(
                 w, x_q, s_u16, group_size=packed.group_size, lanes=lanes, rows=4, shift=shift
             )
         return (acc.astype(np.float32) * np.float32(act_scale * unit_scale)).astype(np.float32)
 
-    w, s_u16, shift = unpack_ternary_tensor(packed)
+    w, s_u16, shift = _get_unpacked(cache, layer_idx, proj_name, packed)
+    if bool(np.all(s_u16 == s_u16[:, :1])):
+        row_mult = (s_u16[:, 0].astype(np.float32) / float(1 << shift)) * np.float32(unit_scale)
+        x_f = x_fp32.astype(np.float32)
+        out = np.empty(packed.n_rows, dtype=np.float32)
+        for r0 in range(0, packed.n_rows, 1024):
+            r1 = min(r0 + 1024, packed.n_rows)
+            out[r0:r1] = (w[r0:r1].astype(np.float32) @ x_f) * row_mult[r0:r1]
+        return out
+
     g = packed.group_size
     n_groups = s_u16.shape[1]
     w_pad = np.zeros((packed.n_rows, n_groups * g), dtype=np.float32)
@@ -314,6 +341,7 @@ def forward_m1_token(
         _emit(trace_hook, f"{p}.attn_norm", h_norm)
 
         q = _run_m1_linear(
+            model.unpacked_cache,
             b_idx,
             "q_proj",
             ly.q_proj,
@@ -324,6 +352,7 @@ def forward_m1_token(
             gemv_fn=gemv_fn,
         )
         k = _run_m1_linear(
+            model.unpacked_cache,
             b_idx,
             "k_proj",
             ly.k_proj,
@@ -334,6 +363,7 @@ def forward_m1_token(
             gemv_fn=gemv_fn,
         )
         v = _run_m1_linear(
+            model.unpacked_cache,
             b_idx,
             "v_proj",
             ly.v_proj,
@@ -384,6 +414,7 @@ def forward_m1_token(
             _emit(trace_hook, f"{p}.attn_sub_norm", attn_out)
 
         o_out = _run_m1_linear(
+            model.unpacked_cache,
             b_idx,
             "o_proj",
             ly.o_proj,
@@ -400,6 +431,7 @@ def forward_m1_token(
         ffn_in = rmsnorm_ref(h, ly.ffn_norm, eps=cfg.rms_eps)
         _emit(trace_hook, f"{p}.ffn_norm", ffn_in)
         gate = _run_m1_linear(
+            model.unpacked_cache,
             b_idx,
             "gate_proj",
             ly.gate_proj,
@@ -410,6 +442,7 @@ def forward_m1_token(
             gemv_fn=gemv_fn,
         )
         up = _run_m1_linear(
+            model.unpacked_cache,
             b_idx,
             "up_proj",
             ly.up_proj,
@@ -430,6 +463,7 @@ def forward_m1_token(
             _emit(trace_hook, f"{p}.ffn_sub_norm", ffn_act)
 
         down = _run_m1_linear(
+            model.unpacked_cache,
             b_idx,
             "down_proj",
             ly.down_proj,

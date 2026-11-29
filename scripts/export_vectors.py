@@ -80,7 +80,7 @@ def export_golden_vectors(
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
     for old_f in dest.iterdir():
-        if old_f.is_file():
+        if old_f.is_file() and old_f.name != "ref_tokens.json":
             old_f.unlink()
 
     rng = np.random.default_rng(seed)
@@ -224,7 +224,7 @@ def export_golden_vectors(
     file_entries: dict[str, dict[str, object]] = {}
     total_bytes = 0
     for fpath in sorted(dest.iterdir()):
-        if not fpath.is_file() or fpath.name == "manifest.json":
+        if not fpath.is_file() or fpath.name in ("manifest.json", "ref_tokens.json"):
             continue
         raw = fpath.read_bytes()
         total_bytes += len(raw)

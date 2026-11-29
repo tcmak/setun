@@ -99,7 +99,7 @@ CANDIDATE_M1_SPECS: dict[str, HFModelSpec] = {
         norm_type="RMSNorm + SubLN",
         activation="SwiGLU (SiLU)",
         rope_theta=10000.0,
-        tie_embeddings=False,
+        tie_embeddings=True,
     ),
     "tiiuae/Falcon-E-1B-Base": HFModelSpec(
         repo_id="tiiuae/Falcon-E-1B-Base",

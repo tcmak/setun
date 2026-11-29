@@ -465,3 +465,66 @@ def greedy_argmax(logits: np.ndarray) -> int:
             f"[setun/ref/ops.py:greedy_argmax] expected non-empty 1D logits, got {arr.shape}."
         )
     return int(np.argmax(arr))
+
+
+def tile_gemv_fast(
+    weights: np.ndarray,
+    activations: np.ndarray,
+    scales: np.ndarray,
+    group_size: int = 128,
+    lanes: int = 64,
+    rows: int = 4,
+    shift: int = 0,
+) -> np.ndarray:
+    """Vectorized int64 grouped ternary GEMV, 100% bit-identical to scalar `tile_gemv`."""
+    if rows < 1:
+        raise ValueError(f"[setun/ref/ops.py:tile_gemv_fast] expected rows >= 1, got {rows}.")
+    if lanes < 1 or group_size < lanes or group_size % lanes != 0:
+        raise ValueError(
+            f"[setun/ref/ops.py:tile_gemv_fast] group_size ({group_size}) must be a multiple "
+            f"of lanes ({lanes})."
+        )
+    if not (0 <= shift <= 30):
+        raise ValueError(
+            f"[setun/ref/ops.py:tile_gemv_fast] expected shift in [0, 30], got {shift}."
+        )
+    w = np.asarray(weights, dtype=np.int8)
+    x = np.asarray(activations, dtype=np.int16)
+    s = np.asarray(scales, dtype=np.int64)
+    if w.ndim != 2 or w.shape[0] < 1 or w.shape[1] < 1:
+        raise ValueError(f"[setun/ref/ops.py:tile_gemv_fast] invalid weight shape {w.shape}.")
+    n_rows, k_cols = w.shape
+    if x.ndim != 1 or x.shape != (k_cols,):
+        raise ValueError(f"[setun/ref/ops.py:tile_gemv_fast] activation mismatch {x.shape}.")
+    if np.any((x < -128) | (x > 127)):
+        raise ValueError("[setun/ref/ops.py:tile_gemv_fast] activations out of int8 range.")
+    n_groups = (k_cols + group_size - 1) // group_size
+    if s.ndim != 2 or s.shape != (n_rows, n_groups) or np.any((s < 0) | (s > 0xFFFF)):
+        raise ValueError("[setun/ref/ops.py:tile_gemv_fast] invalid uint16 group scales.")
+
+    if k_cols <= 65536 and bool(np.all(s == s[:, :1])):
+        x_f32 = x.astype(np.float32)
+        dot_i64 = np.empty(n_rows, dtype=np.int64)
+        for r0 in range(0, n_rows, 1024):
+            r1 = min(r0 + 1024, n_rows)
+            dot_i64[r0:r1] = (w[r0:r1].astype(np.float32) @ x_f32).astype(np.int64)
+        row_acc = dot_i64 * s[:, 0]
+        return row_acc if shift == 0 else (row_acc + np.int64(1 << (shift - 1))) >> np.int64(shift)
+
+    k_pad = n_groups * group_size
+    if k_pad != k_cols:
+        w_pad = np.zeros((n_rows, k_pad), dtype=np.int16)
+        x_pad = np.zeros(k_pad, dtype=np.int16)
+        w_pad[:, :k_cols] = w
+        x_pad[:k_cols] = x
+    else:
+        w_pad = w.astype(np.int16)
+        x_pad = x
+
+    w_grp = w_pad.reshape(n_rows, n_groups, group_size)
+    x_grp = x_pad.reshape(n_groups, group_size)
+    p_g = np.einsum("rgk,gk->rg", w_grp, x_grp, dtype=np.int64)
+    row_acc = np.sum(p_g * s, axis=1, dtype=np.int64)
+    if shift == 0:
+        return row_acc
+    return (row_acc + np.int64(1 << (shift - 1))) >> np.int64(shift)
