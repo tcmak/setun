@@ -4,10 +4,10 @@ ADR-001: Execution Model
 Status: Provisional (Decide at start of Track B)
 Decision: Fixed NPU overlay + binary command stream.
 
-ADR-002: Activation Precision and Granularity (Provisional)
-Status: Provisional for Seasons 1–3 (Revisited in Track A, Task 1.8)
-Decision: int8 signed activations ([-128, 127]) with a per-token scale factor.
-Context & Trade-offs: Keeps lane datapath width at A = 8 bits (and A + 1 = 9 bits after negation) so a group partial sum of size G = 128 fits cleanly inside a 16-bit signed integer (⌈log2(128 · 128 + 1)⌉ + 1 = 16 bits). Block-scaled int8/int16 and FP16 passthrough are deferred until real-model perplexity evaluations in Track A.
+ADR-002: Activation Precision and Granularity
+Status: Accepted (2026-11-29 — Validated on M1 `1bitLLM/bitnet_b1_58-large` in Task 1.8)
+Decision: Dynamic per-token symmetric signed `int8` activations (`[-127, 127]` quantized via `s_x = max(|x|) / 127` on a full `[-128, 127]` `A = 8` hardware datapath), paired with `16`-bit group partial sums (`G <= 128`) and `32`-bit/`48`-bit row accumulators (`0` DSPs in `TernaryDot`).
+Evidence & Trade-offs (docs/NUMERICS.md §7): Evaluated across `100` teacher-forced tokens on `1bitLLM/bitnet_b1_58-large` (`FP32 PPL = 21.9004`), `dynamic_per_token_int8` achieves `PPL = 22.1545` (`+1.16% <= +2.0%` Gate 1 ceiling) and `98.00%` top-1 agreement (`>= 95.0%` Gate 1 floor) at `41.83` Cyclone V ALUT/MAC (`74.08` ECP5 LUT4/MAC, `ADR-004`). Rejected alternatives: `static_int8` (`+0.07%` PPL on in-domain prompts, `40.5` ALUT/MAC, rejected due to unseen-prompt outlier clipping risk); `dynamic_per_group_int8` (`-0.15%` PPL, `99.00%` top-1, rejected due to `+40%` LUT cost at `58.4` ALUT/MAC for per-group `u16 x u16` scale combining); `fp16_passthrough` (`-0.00%` PPL, `100.00%` top-1, rejected due to `4.4x` floating-point adder-tree LUT blowup at `~185` ALUT/MAC, which exceeds ECP5-85F and Cyclone V 80% LUT budgets at `L=64, R>=4`).
 
 ADR-003: Internal Weight Format, Bit-Packing Endianness, and TTAPE v1 Alignment
 Status: Accepted (Container migrated to canonical TTAPE v1 in Task B2; see ADR-014)
@@ -29,7 +29,7 @@ Decision: Host-driven in Seasons 1–3; command sequencer in Track B.
 ADR-006: First Real Model (`M1`) and Multi-Tier Board Compatibility Matrix (Tasks 1.1 & 7.1)
 Status: Accepted (2026-11-29)
 Decision:
-1. Default Cross-Board Benchmark Checkpoint (`M1`): `1bitLLM/bitnet_b1_58-large` (`700M`, MIT license, native 1.58-bit ternary `{-1, 0, +1}`, `L=24, d=1536, ffn=4096, V=32002`, RMSNorm + SubLN + SwiGLU). Its `TTAPE-grouped` (`G=128`) ternary DDR footprint is `174.12 MiB` in Track A hybrid mode and `314.76 MiB` in Track B full-on-chip mode (including FP16 embeddings + `ctx=1024` KV cache + `2 MiB` DMA buffers), fitting comfortably inside both `512 MiB` ECPIX-5 and `1,024 MiB` DE10-Nano DDR3 budgets while exercising genuine `0b00` zero-trit hardware paths (`ADR-013 <= 1B` gate).
+1. Default Cross-Board Benchmark Checkpoint (`M1`): `1bitLLM/bitnet_b1_58-large` (`700M`, MIT license, native 1.58-bit ternary `{-1, 0, +1}`, `L=24, d=1536, ffn=4096, V=32002`, RMSNorm + SubLN + SwiGLU). Its `TTAPE-grouped` (`G=128`) ternary DDR footprint is `174.12 MiB` in Track A hybrid mode and `221.00 MiB` in Track B full-on-chip mode (tied embeddings) (including FP16 embeddings + `ctx=1024` KV cache + `2 MiB` DMA buffers), fitting comfortably inside both `512 MiB` ECPIX-5 and `1,024 MiB` DE10-Nano DDR3 budgets while exercising genuine `0b00` zero-trit hardware paths (`ADR-013 <= 1B` gate).
 2. Supported Multi-Tier Model Family (`scripts/hf_bitnet_to_ttape.py`): Converter and runtime remain generic across open 1.58-bit/1-bit HF `safetensors` checkpoints without modifying frozen `third_party/TernaryTape` (`TTAPE v1.0`): `tiiuae/Falcon-E-1B-Base` (`1B`, Apache-2.0, fits `512 MiB` & `1 GiB`), `prism-ml/Bonsai-1.7B` (`1.7B` Qwen3 GQA+QK-norm, `359.00 MiB` hybrid fits `512 MiB` ECPIX-5 & `1 GiB` DE10-Nano), and `microsoft/bitnet-b1.58-2B-4T` (`2.4B`, MIT, `529.93 MiB` hybrid fits `1 GiB` DE10-Nano).
 
 ADR-007: FPGA Board Selection & Non-Xilinx Dual-Target Strategy (Task 6.1)

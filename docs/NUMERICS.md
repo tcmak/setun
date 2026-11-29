@@ -151,3 +151,16 @@ In the M0 golden decoder (`setun/ref/m0.py`), every linear projection ($Q, K, V,
   1. Per-token `int8` input quantization rounding error bounded by $|\epsilon_x| \le \frac{s_x}{2} = \frac{\max_i |x_i|}{254}$ per lane (`SQNR ≈ 44 dB` on Gaussian activations).
   2. Post-accumulation arithmetic right-shift rounding (`round_shift_right`, bounded by $\frac{1}{2}$ LSB of the shifted output).
 - **Resulting bound:** Across a 2-layer M0 forward pass (14 ternary linear projections across 2 layers), cumulative directional drift remains $< 0.05^\circ$, yielding a final hidden-state cosine similarity of **$\ge 0.9995$** (strictly above the $\ge 0.999$ acceptance gate).
+
+## 7. M1 Activation-Precision Study & Hardware Cost Trade-Off (Task 1.8 / ADR-002)
+
+Measured on **`1bitLLM/bitnet_b1_58-large`** (`build/hf_models/m1/m1.ttape`, `G=128`, `100` teacher-forced tokens across all 5 canonical `ref_tokens.json` trajectories; `FP32` BitLinear oracle `PPL = 21.9004`; hardware cost anchored to Yosys `-nodsp` `TernaryRow` `L=64, G=128` synthesis in `ADR-004`):
+
+| Activation Mode | PPL | PPL Delta vs FP32 | Top-1 Agreement | Group / Row Accum | Est. LUTs / MAC (Cyclone V ALUT / ECP5 LUT4) | Gate 1 (`<=+2%`, `>=95%`) |
+|---|---|---|---|---|---|---|
+| `static_int8` (offline-calibrated per-projection `amax`) | `21.9165` | `+0.07%` | `98.00%` | `16b / 32b` | `40.5` / `71.8` | **PASS** *(outlier-clip risk)* |
+| **`dynamic_per_token_int8` (`ADR-002` selected)** | **`22.1545`** | **`+1.16%`** | **`98.00%`** | **`16b / 32b`** | **`41.8` / `74.1`** | **PASS (Selected)** |
+| `dynamic_per_group_int8` (`G=128` block-scaled) | `21.8676` | `-0.15%` | `99.00%` | `16b / 48b` | `58.4` / `103.5` | **PASS** *(+40% LUT overhead)* |
+| `fp16_passthrough` (`FP16` act, `FP32` float adder tree) | `21.8994` | `-0.00%` | `100.00%` | `32b / 32b` | `185.0` / `328.0` | **PASS** *(4.4x LUT blowup)* |
+
+**Recommendation (`ADR-002`):** Lock in **`dynamic_per_token_int8`** (`A = 8` signed `int8` datapath, `16`-bit group partial sum for `G <= 128`, `32`-bit / `48`-bit row accumulator, `0` DSPs per `TernaryDot`). It clears Gate 1 with comfortable margin (`+1.16%` PPL delta, `98.00%` top-1 agreement), matches `1bitLLM` QAT (`activation_quant`) without offline calibration clipping fragility, avoids per-group `u16 x u16` scale-combining hardware (`+40%` LUTs), and is **`4.4x` more area-efficient** than `fp16_passthrough`.

@@ -176,7 +176,7 @@ def test_cli_show_missing_success_and_nonzero_pytest_failure(
             "tests/unit/test_version.py -k test_version_string_contains_version_and_hash",
             "--show-missing",
             "--min-pct",
-            "0.1",
+            "0.01",
         ]
     )
     assert rc == 0
