@@ -134,6 +134,8 @@ class TernaryAccel(Module, AutoCSR):
                 CSRField("start", size=1, offset=2, pulse=True, description="Validate & start"),
                 CSRField("req_enable", size=1, offset=3, reset=0, description="Enable Requantize"),
                 CSRField("req_sym", size=1, offset=4, reset=0, description="Symmetric int8 clamp"),
+                CSRField("act_bank", size=1, offset=5, reset=0, description="Ping-pong act bank"),
+                CSRField("reuse_acts", size=1, offset=6, reset=0, description="Reuse tile acts"),
             ],
         )
         self.cfg = CSRStorage(
@@ -274,7 +276,7 @@ class TernaryAccel(Module, AutoCSR):
         # Synchronous BRAM Scratchpads (async_read=False -> RAMB18E1 / DP16KD)
         # -------------------------------------------------------------------
         act_mem_depth = max(self.total_act_words, 2)
-        act_scratch_mem = Memory(width=32, depth=act_mem_depth)
+        act_scratch_mem = Memory(width=32, depth=2 * act_mem_depth)
         act_wr_port = act_scratch_mem.get_port(write_capable=True)
         act_rd_port = act_scratch_mem.get_port(async_read=False)
         self.specials += act_scratch_mem, act_wr_port, act_rd_port
@@ -312,6 +314,9 @@ class TernaryAccel(Module, AutoCSR):
         start_sig = self.ctrl.fields.start
         req_en_sig = self.ctrl.fields.req_enable
         req_sym_sig = self.ctrl.fields.req_sym
+        act_bank_sig = self.ctrl.fields.act_bank
+        reuse_acts_sig = self.ctrl.fields.reuse_acts
+        act_bank_latched = Signal(name="act_bank_latched")
         shift_sig = self.cfg.fields.shift
         num_rows_sig = self.cfg.fields.num_rows
         k_cols_sig = self.dim_k.fields.k_cols
@@ -398,9 +403,9 @@ class TernaryAccel(Module, AutoCSR):
         ]
 
         # DMA Scale & Trit FIFOs (reset cleanly on clear or start)
-        max_beats_in_burst = (64 + self.words_per_beat - 1) // self.words_per_beat
-        trit_fifo_depth = max_beats_in_burst + 8
-        scale_fifo = ResetInserter()(SyncFIFOBuffered(width=32, depth=64))
+        max_beats_in_burst = (256 + self.words_per_beat - 1) // self.words_per_beat
+        trit_fifo_depth = 2 * max_beats_in_burst + 16
+        scale_fifo = ResetInserter()(SyncFIFOBuffered(width=32, depth=256))
         trit_fifo = ResetInserter()(SyncFIFOBuffered(width=beat_bits + 1, depth=trit_fifo_depth))
         self.submodules.scale_fifo = scale_fifo
         self.submodules.trit_fifo = trit_fifo
@@ -619,21 +624,29 @@ class TernaryAccel(Module, AutoCSR):
             ]
         )
 
+        act_bank_base = Signal(18, name="act_bank_base")
         dma_act_fire = Signal(name="dma_act_fire")
         self.comb += [
+            act_bank_base.eq(
+                Mux(
+                    Mux(loading_acts | any_dma_run, act_bank_latched, act_bank_sig),
+                    act_mem_depth,
+                    0,
+                )
+            ),
             dma_act_fire.eq(rx_act_v),
             If(
                 dma_act_fire,
-                act_wr_port.adr.eq(dma_act_idx),
+                act_wr_port.adr.eq(act_bank_base + dma_act_idx),
                 act_wr_port.dat_w.eq(wb_rx_dat),
                 act_wr_port.we.eq(1),
             ).Else(
-                act_wr_port.adr.eq(act_wr_ptr),
+                act_wr_port.adr.eq(act_bank_base + act_wr_ptr),
                 act_wr_port.dat_w.eq(self.act_word_data.storage),
                 act_wr_port.we.eq(self.act_word_data.re),
             ),
             ld_issue_en.eq(loading_acts & (~act_dma_active) & (ld_req_idx < load_word_limit)),
-            act_rd_port.adr.eq(ld_req_idx),
+            act_rd_port.adr.eq(act_bank_base + ld_req_idx),
             If(
                 dma_act_fire,
                 self.tile.act_wr_addr.eq(dma_act_slice_idx),
@@ -930,8 +943,8 @@ class TernaryAccel(Module, AutoCSR):
             for w in range(self.words_per_beat)
         ]
 
-        next_scale_burst = Mux(dma_scale_words_rem > 32, 32, dma_scale_words_rem[0:17])
-        next_trit_burst = Mux(dma_trit_words_rem > 64, 64, dma_trit_words_rem[0:17])
+        next_scale_burst = Mux(dma_scale_words_rem > 128, 128, dma_scale_words_rem[0:17])
+        next_trit_burst = Mux(dma_trit_words_rem > 256, 256, dma_trit_words_rem[0:17])
 
         stripe_sync_stmts = []
         if rows == 1:
@@ -1086,10 +1099,11 @@ class TernaryAccel(Module, AutoCSR):
                 ).Else(
                     err_sticky.eq(0),
                     err_code_reg.eq(0),
-                    loading_acts.eq(1),
+                    act_bank_latched.eq(act_bank_sig),
+                    loading_acts.eq(~reuse_acts_sig),
                     load_word_limit.eq(target_load_words),
                     weight_dma_active.eq(self.weight_addr.storage != 0),
-                    act_dma_active.eq(self.act_addr.storage != 0),
+                    act_dma_active.eq((self.act_addr.storage != 0) & (~reuse_acts_sig)),
                     out_dma_active.eq(self.out_addr.storage != 0),
                     out_dma_done.eq(self.out_addr.storage == 0),
                     cur_act_waddr.eq(self.act_addr.storage[2:32]),
@@ -1102,7 +1116,7 @@ class TernaryAccel(Module, AutoCSR):
                     latched_trit_w_per_row.eq(trit_w_per_row_wire),
                     latched_out_last_idx.eq(Mux(req_en_sig, nrows_m1 >> 2, nrows_m1)),
                     If(
-                        self.act_addr.storage != 0,
+                        (self.act_addr.storage != 0) & (~reuse_acts_sig),
                         burst_rem.eq(target_load_words),
                         wb_cyc_r.eq(1),
                         wb_we_r.eq(0),
@@ -1209,7 +1223,7 @@ class TernaryAccel(Module, AutoCSR):
                         _DMA_PREP_2: [dma_state.eq(_DMA_STREAM_ARB)],
                         _DMA_STREAM_ARB: [
                             If(
-                                (dma_scale_words_rem != 0) & (scale_fifo.level <= 27),
+                                (dma_scale_words_rem != 0) & (scale_fifo.level <= 120),
                                 burst_rem.eq(next_scale_burst),
                                 wb_cyc_r.eq(1),
                                 wb_we_r.eq(0),
@@ -1221,7 +1235,8 @@ class TernaryAccel(Module, AutoCSR):
                                 dma_state.eq(_DMA_SCALE_BURST),
                             )
                             .Elif(
-                                (dma_trit_words_rem != 0) & (trit_fifo.level <= 3),
+                                (dma_trit_words_rem != 0)
+                                & (trit_fifo.level <= (max_beats_in_burst + 8)),
                                 burst_rem.eq(next_trit_burst),
                                 wb_cyc_r.eq(1),
                                 wb_we_r.eq(0),

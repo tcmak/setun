@@ -279,6 +279,9 @@ class RefBusBackend:
             tuple[np.ndarray, np.ndarray, int, int],
         ] = {}
         self._cache_max_end: int = 0
+        act_cap = max(((max_k + group_size - 1) // group_size) * group_size, 4)
+        self._act_banks: list[bytearray] = [bytearray(act_cap), bytearray(act_cap)]
+        self._tile_acts: bytearray = bytearray(act_cap)
         self._init_csrs()
 
     def _reg_addr(self, name: str) -> int:
@@ -358,9 +361,18 @@ class RefBusBackend:
         trit_bytes = num_rows * (k_pad // 4)
         scale_bytes = num_rows * n_groups * 2
 
-        acts_i8 = np.frombuffer(
-            memoryview(self._ram)[self._ram_slice(a_addr, k_cols)], dtype=np.int8
-        ).copy()
+        act_bank = (ctrl_val >> 5) & 0x1
+        reuse_acts = bool((ctrl_val >> 6) & 0x1)
+        if reuse_acts:
+            acts_i8 = np.frombuffer(self._tile_acts[:k_cols], dtype=np.int8).copy()
+        elif a_addr != 0:
+            act_raw = bytes(memoryview(self._ram)[self._ram_slice(a_addr, k_pad)])
+            self._act_banks[act_bank][:k_pad] = act_raw
+            self._tile_acts[:k_pad] = act_raw
+            acts_i8 = np.frombuffer(self._tile_acts[:k_cols], dtype=np.int8).copy()
+        else:
+            self._tile_acts[:k_pad] = self._act_banks[act_bank][:k_pad]
+            acts_i8 = np.frombuffer(self._tile_acts[:k_cols], dtype=np.int8).copy()
 
         if num_rows * k_cols >= 16384 and k_cols % self.group_size == 0:
             ck = (w_addr, s_addr, num_rows, k_cols, shift)
@@ -444,7 +456,8 @@ class RefBusBackend:
                 self._ram[self._ram_slice(o_addr, num_rows * 4)] = out_i32.tobytes()
             out_beats = num_rows if o_addr != 0 else 0
 
-        read_beats = (k_pad // 4) + ((scale_bytes + 3) // 4) + (trit_bytes // 4)
+        act_beats = (k_pad // 4) if (a_addr != 0 and not reuse_acts) else 0
+        read_beats = act_beats + ((scale_bytes + 3) // 4) + (trit_bytes // 4)
         total_beats = read_beats + out_beats
         total_cycles = total_beats + 16
 
@@ -595,7 +608,13 @@ class AsyncAccelDriver:
         req_sym: bool = False,
         req_scale_u16: int = 1,
         req_shift: int = 0,
+        act_bank: int = 0,
+        reuse_acts: bool = False,
     ) -> None:
+        if int(act_bank) not in (0, 1):
+            raise ValueError(
+                f"[setun.runtime.driver:launch] act_bank must be 0 or 1, got {act_bank}."
+            )
         if not (0 <= int(shift) <= 30):
             raise ValueError(
                 f"[setun.runtime.driver:launch] shift must be in [0, 30], got {shift}."
@@ -629,7 +648,7 @@ class AsyncAccelDriver:
         k_pad = n_groups * max(group_size, 1)
         w_bytes = (num_rows * (k_pad // 4)) if weight_addr != 0 else 0
         s_bytes = (num_rows * n_groups * 2) if scale_addr != 0 else 0
-        a_bytes = k_pad if act_addr != 0 else 0
+        a_bytes = k_pad if (act_addr != 0 and not reuse_acts) else 0
         o_bytes = (num_rows if req_enable else num_rows * 4) if out_addr != 0 else 0
         self._last_launch_bytes = w_bytes + s_bytes + a_bytes + o_bytes
 
@@ -638,6 +657,8 @@ class AsyncAccelDriver:
             | (1 << 2)  # start
             | ((1 if req_enable else 0) << 3)
             | ((1 if req_sym else 0) << 4)
+            | ((int(act_bank) & 0x1) << 5)
+            | ((1 if reuse_acts else 0) << 6)
         )
         await self.write_csr("ctrl", ctrl_word)
 
@@ -833,6 +854,7 @@ def _open_litex_sim_driver(
         f"R{rows}_L{lanes}_G{group_size}_B{beat_bits}_K{max_k}_N{max_rows}_M{main_ram_size}{xtag}"
     )
     h.update(cfg_tag.encode("utf-8"))
+    h.update(f"_bb{int(ram_wait_jitter_seed == 0)}".encode())
     if ram_init is not None:
         h.update(Path(ram_init).read_bytes())
 
@@ -862,7 +884,7 @@ def _open_litex_sim_driver(
             integrated_rom_size=0,
             integrated_main_ram_size=main_ram_size,
             ram_wait_jitter_seed=ram_wait_jitter_seed,
-            bus_bursting=False,
+            bus_bursting=(ram_wait_jitter_seed == 0),
         )
         sim_config = SimConfig()
         sim_config.add_clocker("sys_clk", freq_hz=soc.clk_freq)

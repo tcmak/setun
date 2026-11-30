@@ -114,6 +114,8 @@ class HybridM1Runner:
         )
         self.forward_steps: int = 0
         self.gemv_calls: int = 0
+        self._last_act_bytes: bytes | None = None
+        self._cur_act_bank: int = 0
         self.total_cycles: int = 0
         self.total_bus_beats: int = 0
         self.total_bytes_moved: int = 0
@@ -144,7 +146,12 @@ class HybridM1Runner:
         n_groups = (packed.n_cols + packed.group_size - 1) // packed.group_size
         k_pad = n_groups * packed.group_size
         x_pad = np.pad(x_q, (0, k_pad - packed.n_cols))
-        self.driver.dma_write(self.act_addr, x_pad.tobytes())
+        act_bytes = x_pad.tobytes()
+        can_reuse = self._last_act_bytes == act_bytes
+        if not can_reuse:
+            self._cur_act_bank ^= 1
+            self.driver.dma_write(self.act_addr, act_bytes)
+            self._last_act_bytes = act_bytes
 
         row_limit = packed.n_rows if self.hw_max_rows is None else self.hw_max_rows
         chunk_rows = max(16, (row_limit // 16) * 16) if row_limit >= 16 else max(1, row_limit)
@@ -160,8 +167,10 @@ class HybridM1Runner:
                 shift=packed.shift,
                 weight_addr=slot.w_addr + r0 * row_w_bytes,
                 scale_addr=slot.s_addr + r0 * row_s_bytes,
-                act_addr=self.act_addr,
+                act_addr=0 if (can_reuse or r0 > 0) else self.act_addr,
                 out_addr=self.out_addr + r0 * 4,
+                act_bank=self._cur_act_bank,
+                reuse_acts=(can_reuse or r0 > 0),
                 act_scale=1.0,
                 req_enable=False,
             )

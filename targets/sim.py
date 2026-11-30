@@ -18,7 +18,7 @@ from litex.soc.integration.soc_core import (
     soc_core_args,
 )
 from litex.soc.interconnect import wishbone
-from migen import If, Module, Signal
+from migen import If, Memory, Module, Mux, Signal
 from migen.genlib.io import CRG
 
 from setun.accelerators.stub import AccelStub
@@ -88,6 +88,48 @@ class WishboneWaitJitter(Module):
         ]
 
 
+class _BurstingWishboneSRAM(Module):
+    """Word-addressed 32-bit Wishbone SRAM with 1-beat/cycle CTI=0b010 read bursting."""
+
+    def __init__(self, size: int, init: list[int] | None = None, name: str = "main_ram") -> None:
+        self.bus = bus = wishbone.Interface(
+            data_width=32, address_width=32, addressing="word", bursting=True
+        )
+        self.mem = mem = Memory(32, size // 4, init=init, name=name)
+        port = mem.get_port(write_capable=True, we_granularity=8)
+        self.specials += mem, port
+
+        adr_w = len(port.adr)
+        is_inc = Signal()
+        burst_active = Signal()
+        burst_adr = Signal(adr_w)
+        cur_adr = Signal(adr_w)
+
+        self.comb += [
+            is_inc.eq(bus.cyc & bus.stb & (~bus.we) & (bus.cti == 0b010)),
+            cur_adr.eq(Mux(burst_active, burst_adr, bus.adr[:adr_w])),
+            port.adr.eq(cur_adr),
+            port.dat_w.eq(bus.dat_w),
+            bus.dat_r.eq(port.dat_r),
+            *[
+                port.we[i].eq(bus.cyc & bus.stb & bus.we & bus.sel[i] & (~bus.ack))
+                for i in range(4)
+            ],
+        ]
+        self.sync += [
+            bus.ack.eq(0),
+            If(
+                is_inc,
+                bus.ack.eq(1),
+                burst_active.eq(1),
+                burst_adr.eq(cur_adr + 1),
+            ).Else(
+                burst_active.eq(0),
+                If(bus.cyc & bus.stb & (~bus.ack), bus.ack.eq(1)),
+            ),
+        ]
+
+
 class SetunSimSoC(SoCCore):
     def __init__(
         self,
@@ -125,11 +167,17 @@ class SetunSimSoC(SoCCore):
 
         j_size = 0
         j_init = None
+        b_size = 0
+        b_init = None
         if ram_wait_jitter_seed != 0:
             j_size = int(kwargs.get("integrated_main_ram_size", 0x400000))
             j_init = kwargs.pop("integrated_main_ram_init", None)
             kwargs["integrated_main_ram_size"] = 0
             kwargs["bus_bursting"] = False
+        elif bool(kwargs.get("bus_bursting", True)):
+            b_size = int(kwargs.get("integrated_main_ram_size", 0x400000))
+            b_init = kwargs.pop("integrated_main_ram_init", None)
+            kwargs["integrated_main_ram_size"] = 0
 
         super().__init__(
             platform=platform,
@@ -147,6 +195,12 @@ class SetunSimSoC(SoCCore):
             orig = int(self.mem_map.get("main_ram", 0x40000000))
             self.bus.add_slave(
                 "main_ram", self.ram_jitter.bus, SoCRegion(origin=orig, size=j_size, mode="rwx")
+            )
+        elif b_size > 0:
+            self.main_ram = _BurstingWishboneSRAM(b_size, init=b_init, name="main_ram")
+            orig = int(self.mem_map.get("main_ram", 0x40000000))
+            self.bus.add_slave(
+                "main_ram", self.main_ram.bus, SoCRegion(origin=orig, size=b_size, mode="rwx")
             )
         if use_external_crg:
             self.crg = CRG(platform.request("sys_clk"), platform.request("sys_rst"))

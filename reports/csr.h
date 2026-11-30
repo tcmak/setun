@@ -114,6 +114,10 @@
 #define CSR_TERNARY_ACCEL_CTRL_REQ_ENABLE_SIZE 1
 #define CSR_TERNARY_ACCEL_CTRL_REQ_SYM_OFFSET 4
 #define CSR_TERNARY_ACCEL_CTRL_REQ_SYM_SIZE 1
+#define CSR_TERNARY_ACCEL_CTRL_ACT_BANK_OFFSET 5
+#define CSR_TERNARY_ACCEL_CTRL_ACT_BANK_SIZE 1
+#define CSR_TERNARY_ACCEL_CTRL_REUSE_ACTS_OFFSET 6
+#define CSR_TERNARY_ACCEL_CTRL_REUSE_ACTS_SIZE 1
 #define CSR_TERNARY_ACCEL_CFG_SHIFT_OFFSET 0
 #define CSR_TERNARY_ACCEL_CFG_SHIFT_SIZE 6
 #define CSR_TERNARY_ACCEL_CFG_NUM_ROWS_OFFSET 8
@@ -583,6 +587,40 @@ static inline uint32_t ternary_accel_ctrl_req_sym_replace(uint32_t oldword, uint
 static inline void ternary_accel_ctrl_req_sym_write(uint32_t plain_value) {
 	uint32_t oldword = ternary_accel_ctrl_read();
 	uint32_t newword = ternary_accel_ctrl_req_sym_replace(oldword, plain_value);
+	ternary_accel_ctrl_write(newword);
+}
+static inline uint32_t ternary_accel_ctrl_act_bank_extract(uint32_t oldword) {
+	uint32_t mask = 0x1;
+	return ((oldword >> 5) & mask);
+}
+static inline uint32_t ternary_accel_ctrl_act_bank_read(void) {
+	uint32_t word = ternary_accel_ctrl_read();
+	return ternary_accel_ctrl_act_bank_extract(word);
+}
+static inline uint32_t ternary_accel_ctrl_act_bank_replace(uint32_t oldword, uint32_t plain_value) {
+	uint32_t mask = 0x1;
+	return (oldword & (~(mask << 5))) | ((mask & plain_value) << 5);
+}
+static inline void ternary_accel_ctrl_act_bank_write(uint32_t plain_value) {
+	uint32_t oldword = ternary_accel_ctrl_read();
+	uint32_t newword = ternary_accel_ctrl_act_bank_replace(oldword, plain_value);
+	ternary_accel_ctrl_write(newword);
+}
+static inline uint32_t ternary_accel_ctrl_reuse_acts_extract(uint32_t oldword) {
+	uint32_t mask = 0x1;
+	return ((oldword >> 6) & mask);
+}
+static inline uint32_t ternary_accel_ctrl_reuse_acts_read(void) {
+	uint32_t word = ternary_accel_ctrl_read();
+	return ternary_accel_ctrl_reuse_acts_extract(word);
+}
+static inline uint32_t ternary_accel_ctrl_reuse_acts_replace(uint32_t oldword, uint32_t plain_value) {
+	uint32_t mask = 0x1;
+	return (oldword & (~(mask << 6))) | ((mask & plain_value) << 6);
+}
+static inline void ternary_accel_ctrl_reuse_acts_write(uint32_t plain_value) {
+	uint32_t oldword = ternary_accel_ctrl_read();
+	uint32_t newword = ternary_accel_ctrl_reuse_acts_replace(oldword, plain_value);
 	ternary_accel_ctrl_write(newword);
 }
 static inline uint32_t ternary_accel_cfg_shift_extract(uint32_t oldword) {

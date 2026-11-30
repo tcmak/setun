@@ -81,7 +81,7 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
   - [x] `7.1` `M1` DDR & KV-cache memory budget (`docs/memory_budget.md`: `172.14 MiB` hybrid DDR ≤ `512 MB` ECPIX-5 / `1 GB` DE10-Nano; `--ddr-manifest` preload fast path)
   - [ ] `7.2` Hybrid `M1` runner (`setun/runtime/m1_runner.py`: `GEMV` on `TernaryAccel`, non-linear ops on host) & layer-by-layer `setun diff` parity (`ref` & `sim` verified bit-exact on `700M` `M1`; `board` pending silicon)
   - [ ] `7.4` Live terminal text generation (`setun run --prompt --tokenizer`, 5 prompts × 64 greedy tokens bit-exact vs. `1.5b` golden)
-  - [ ] `7.3` DDR memory-system tuning (`≥ 70%` theoretical DDR bandwidth sustained during tile streaming)
+  - [ ] `7.3` DDR memory-system tuning (`≥ 70%` theoretical DDR bandwidth sustained during tile streaming) (`97.65%` Verilator RTL & `88.40%` DDR3 model in `docs/bandwidth_tuning.md`; `board` pending silicon)
   - [ ] `7.5` & `7.6` Silicon 1-hour stability soak, hardware perplexity parity, and `tok/s` vs. roofline bandwidth report
 - **Track B — Full Decoder on Chip with Command Sequencer (Gate 4):** `4.1`–`4.8`, `4.10`, `4.11`.
 - **Track C — Hardware Command-Schedule Emitter `setun pack-schedule | inspect` (Gate 5):** Lower `.ttape` layer graphs into static DMA/command-sequencer descriptor tables (`5.1`–`5.8`; strictly hardware descriptor packing, not a general host compiler).

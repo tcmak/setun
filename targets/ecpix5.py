@@ -158,7 +158,7 @@ class _WishboneRegSlice(Module):
                 If(
                     slave.ack,
                     busy.eq(0),
-                    slave.cyc.eq(0),
+                    slave.cyc.eq(master.cyc & (master.cti == 0b010)),
                     slave.stb.eq(0),
                     master.dat_r.eq(slave.dat_r),
                     ack_r.eq(1),

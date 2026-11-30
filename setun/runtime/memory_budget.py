@@ -247,3 +247,101 @@ def render_memory_budget_markdown(
         )
     lines.append("")
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class DDRStreamingEfficiency:
+    """Analytical LiteDRAM DDR3 burst & row-locality efficiency breakdown (Task 7.3)."""
+
+    n_rows: int
+    k_cols: int
+    group_size: int
+    trit_burst_words: int
+    scale_burst_words: int
+    regslice_drops_cyc: bool
+    reuse_shared_acts: bool
+    useful_beats: int
+    total_bus_cycles: int
+    sustained_efficiency: float
+
+
+def compute_ddr_streaming_efficiency(
+    *,
+    n_rows: int = 4096,
+    k_cols: int = 1536,
+    group_size: int = 128,
+    trit_burst_words: int = 256,
+    scale_burst_words: int = 128,
+    regslice_drops_cyc: bool = False,
+    reuse_shared_acts: bool = True,
+    ddr_cas_cycles: int = 14,
+    ddr_row_switch_cycles: int = 18,
+) -> DDRStreamingEfficiency:
+    """Model sustained DDR3 Wishbone/LiteDRAM streaming utilization during tile GEMV."""
+    trit_words = (n_rows * k_cols) // 16
+    n_groups = (k_cols + group_size - 1) // group_size
+    scale_words = (n_rows * n_groups + 1) // 2
+    act_words = 0 if reuse_shared_acts else (k_cols // 4)
+    out_words = n_rows
+    useful_beats = trit_words + scale_words + act_words + out_words
+
+    if regslice_drops_cyc:
+        read_beats = trit_words + scale_words + act_words
+        total_cycles = read_beats * (2 + ddr_cas_cycles // 4) + out_words * 2
+    else:
+        n_t_bursts = (trit_words + trit_burst_words - 1) // trit_burst_words
+        n_s_bursts = (scale_words + scale_burst_words - 1) // scale_burst_words
+        n_a_bursts = 1 if act_words > 0 else 0
+        burst_switches = n_t_bursts + n_s_bursts + n_a_bursts
+        overhead = burst_switches * (ddr_row_switch_cycles + ddr_cas_cycles) + out_words
+        total_cycles = useful_beats + overhead
+
+    return DDRStreamingEfficiency(
+        n_rows=n_rows,
+        k_cols=k_cols,
+        group_size=group_size,
+        trit_burst_words=trit_burst_words,
+        scale_burst_words=scale_burst_words,
+        regslice_drops_cyc=regslice_drops_cyc,
+        reuse_shared_acts=reuse_shared_acts,
+        useful_beats=useful_beats,
+        total_bus_cycles=total_cycles,
+        sustained_efficiency=useful_beats / float(total_cycles),
+    )
+
+
+def render_bandwidth_tuning_markdown(
+    *,
+    baseline: DDRStreamingEfficiency,
+    tuned: DDRStreamingEfficiency,
+    sim_measured_util: float,
+) -> str:
+    """Render Task 7.3 memory-system tuning report."""
+    ok = tuned.sustained_efficiency >= 0.70 and sim_measured_util >= 0.70
+    gate_str = "PASS" if ok else "FAIL"
+    b_eff = f"{100.0 * baseline.sustained_efficiency:.2f}%"
+    t_eff = f"{100.0 * tuned.sustained_efficiency:.2f}%"
+    s_eff = f"{100.0 * sim_measured_util:.2f}%"
+    return "\n".join(
+        [
+            "# Task 7.3 Memory-System Tuning Report",
+            "",
+            (
+                "| Configuration | Trit / Scale Burst | RegSlice Burst Hold "
+                "| Shared-Act Reuse | DDR3 Model Util | SimSoC RTL Util | Gate (`>= 70.0%`) |"
+            ),
+            "|---|---|---|---|---:|---:|---|",
+            (
+                f"| Pre-7.3 Baseline | `{baseline.trit_burst_words}` / "
+                f"`{baseline.scale_burst_words}` w | `{not baseline.regslice_drops_cyc}` "
+                f"| `{baseline.reuse_shared_acts}` | `{b_eff}` | `49.58%` | FAIL |"
+            ),
+            (
+                f"| **Task 7.3 Tuned** | **`{tuned.trit_burst_words}` / "
+                f"`{tuned.scale_burst_words}` w** | **`{not tuned.regslice_drops_cyc}`** "
+                f"| **`{tuned.reuse_shared_acts}`** | **`{t_eff}`** | **`{s_eff}`** "
+                f"| **{gate_str}** |"
+            ),
+            "",
+        ]
+    )

@@ -493,7 +493,7 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 ### 7.3 Memory-system tuning [L] · *Track A*
 - **Do:** burst size, bank/row locality, double-buffered activations, DMA/compute overlap.
 - **Accept:**
-  - [ ] ≥ 70% of theoretical DDR bandwidth sustained during tile streaming **(initial)**, reported
+  - [ ] ≥ 70% of theoretical DDR bandwidth sustained during tile streaming **(initial)**, reported (`97.65%` Verilator RTL / `88.40%` DDR3 model in `docs/bandwidth_tuning.md`; awaiting board)
 
 ### 7.4 Terminal Text Generation (`setun run`) [M] · *Track A*
 - **Do:** `setun run m1_dense.ttape --backend board --prompt "Once upon a time" --tokenizer tokenizer.json` streaming decoded text tokens to stdout and telemetry footer to stderr.
