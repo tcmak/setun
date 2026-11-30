@@ -9,8 +9,11 @@ from pathlib import Path
 
 from setun import __version__
 from setun.ref.m0 import load_m0_model
+from setun.ref.m1 import load_m1_model
 from setun.runtime.driver import add_backend_argument
 from setun.runtime.m0_runner import open_m0_backend, run_m0_greedy
+from setun.runtime.m1_runner import run_m1_greedy
+from setun.runtime.tokenizer import HFTokenizerLite
 from setun.runtime.trace import (
     TraceRecorder,
     diff_traces,
@@ -20,6 +23,7 @@ from setun.runtime.trace import (
 )
 from setun.runtime.weight_loader import (
     export_ttape_sd_image,
+    is_m1_ttape,
     load_ttape_to_ddr,
     verify_ttape_container,
 )
@@ -90,6 +94,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional output path for per-op STRC binary trace (for `setun diff`)",
     )
+    run_p.add_argument(
+        "--tokenizer",
+        type=Path,
+        default=None,
+        help="Optional HF tokenizer.json for text prompts & decoded output",
+    )
+    run_p.add_argument(
+        "--max-layers",
+        type=int,
+        default=None,
+        help="Optional layer limit (1..n_layers) for M1 bring-up (Task 7.2)",
+    )
+    run_p.add_argument(
+        "--ddr-manifest",
+        type=Path,
+        default=None,
+        help="Preloaded SD/DDR .ddr.json manifest (skips UART/DMA weight upload)",
+    )
     run_p.add_argument("--rand-reset-seed", type=int, default=None)
     run_p.add_argument("--ram-jitter-seed", type=int, default=0)
     run_p.add_argument(
@@ -153,18 +175,90 @@ def build_parser() -> argparse.ArgumentParser:
 def _cmd_run(args: argparse.Namespace) -> int:
     if args.tokens < 1:
         raise ValueError(f"[setun run] --tokens must be >= 1, got {args.tokens}.")
-
-    prompt_parts = [p.strip() for p in args.prompt.split(",") if p.strip()]
-    if not prompt_parts:
-        raise ValueError("[setun run] --prompt must contain at least one integer token ID.")
-    prompt_ids = [int(p) for p in prompt_parts]
-
     if args.clk_mhz is not None and args.clk_mhz <= 0.0:
         raise ValueError(f"[setun run] --clk-mhz must be > 0, got {args.clk_mhz}.")
 
+    tok = HFTokenizerLite.from_file(args.tokenizer) if args.tokenizer is not None else None
+    if tok is not None:
+        prompt_ids = tok.encode(args.prompt, add_bos=True)
+    else:
+        prompt_parts = [p.strip() for p in args.prompt.split(",") if p.strip()]
+        if not prompt_parts:
+            raise ValueError("[setun run] --prompt must contain at least one integer token ID.")
+        prompt_ids = [int(p) for p in prompt_parts]
+
     clk_hz = (args.clk_mhz * 1e6) if args.clk_mhz is not None else None
+    is_m1 = False
     if args.model.suffix == ".ttape":
         verify_ttape_container(args.model)
+        is_m1 = is_m1_ttape(args.model)
+
+    if is_m1:
+        m1_model = load_m1_model(args.model)
+        recorder = (
+            TraceRecorder(
+                metadata={
+                    "backend": args.backend,
+                    "model": m1_model.config.model_type,
+                    "prompt": prompt_ids,
+                    "tokens": args.tokens,
+                }
+            )
+            if args.trace is not None
+            else None
+        )
+        emitted_ids: list[int] = []
+        prev_text = ""
+
+        def _emit_m1(tok_id: int) -> None:
+            nonlocal prev_text
+            emitted_ids.append(tok_id)
+            if tok is not None:
+                cur_text = tok.decode(emitted_ids)
+                sys.stdout.write(cur_text[len(prev_text) :])
+                prev_text = cur_text
+            else:
+                prefix = " " if len(emitted_ids) > 1 else ""
+                sys.stdout.write(f"{prefix}{tok_id}")
+            sys.stdout.flush()
+
+        _, _, _, summary = run_m1_greedy(
+            m1_model,
+            backend=args.backend,
+            prompt_tokens=prompt_ids,
+            max_new_tokens=args.tokens,
+            max_layers=args.max_layers,
+            clk_freq_hz=clk_hz,
+            rand_reset_seed=args.rand_reset_seed,
+            ram_wait_jitter_seed=args.ram_jitter_seed,
+            board_uri=args.board_uri,
+            csr_json=args.csr_json,
+            verify_weights=args.verify_weights,
+            ddr_manifest=args.ddr_manifest,
+            on_token=_emit_m1,
+            trace_hook=recorder,
+        )
+        print(flush=True)
+        if args.trace is not None and recorder is not None:
+            save_trace(args.trace, recorder.entries, metadata=recorder.metadata)
+        clk_mhz = summary.backend_clk_hz / 1e6
+        print(
+            f"[setun run] backend={args.backend} model={m1_model.config.model_type} "
+            f"prompt={list(summary.prompt_tokens)} tokens={len(summary.generated_tokens)} "
+            f"forward_steps={summary.forward_steps} gemv_calls={summary.gemv_calls}",
+            file=sys.stderr,
+        )
+        print(
+            f"[setun perf] total_cycles={summary.total_cycles} "
+            f"cycles/tok={summary.cycles_per_token:.1f} "
+            f"bus_beats={summary.total_bus_beats} "
+            f"bus_util={summary.bus_utilization * 100.0:.2f}% "
+            f"bytes_moved={summary.total_bytes_moved} "
+            f"MB/s={summary.mb_per_sec:.4f} (clk={clk_mhz:.2f} MHz)",
+            file=sys.stderr,
+        )
+        return 0
+
     model = load_m0_model(args.model)
 
     recorder = (

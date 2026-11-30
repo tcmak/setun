@@ -1,0 +1,319 @@
+"""Task 7.2: Hybrid M1 decode engine (GEMV on TernaryAccel, non-linear ops on host)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+
+from setun.ref.format import PackedTernaryTensor
+from setun.ref.m1 import M1KVCache, M1Model, TraceHook, forward_m1_token
+from setun.ref.ops import greedy_argmax
+from setun.runtime.driver import AccelDriver, open_backend
+from setun.runtime.m0_runner import PROJ_NAMES, HybridDecodeSummary
+from setun.runtime.weight_loader import (
+    StagedProjection,
+    TTapeChecksumSummary,
+    build_m0_ddr_arena,
+    report_from_ddr_manifest,
+    stage_m0_model_to_ddr,
+)
+
+
+def slice_m1_model(model: M1Model, max_layers: int | None = None) -> M1Model:
+    """Return a shallow M1Model view truncated to `max_layers` (`1..n_layers`)."""
+    if max_layers is None:
+        return model
+    total_l = len(model.layers)
+    if not (1 <= max_layers <= total_l):
+        raise ValueError(
+            f"[setun.runtime.m1_runner] max_layers={max_layers} out of range [1, {total_l}]."
+        )
+    if max_layers == total_l:
+        return model
+    return replace(
+        model,
+        config=replace(model.config, n_layers=max_layers),
+        layers=model.layers[:max_layers],
+        unpacked_cache={},
+    )
+
+
+@contextmanager
+def open_m1_backend(
+    model: M1Model,
+    backend: str,
+    *,
+    rows: int = 4,
+    max_layers: int | None = None,
+    ram_init: Path | str | None = None,
+    extra_footprint_bytes: int = 0,
+    rand_reset_seed: int | None = None,
+    ram_wait_jitter_seed: int = 0,
+    board_uri: str | None = None,
+    csr_json: Path | str | None = None,
+) -> Iterator[AccelDriver]:
+    """Open an AccelDriver sized to `model` geometry and DDR arena footprint."""
+    eff = slice_m1_model(model, max_layers=max_layers)
+    cfg = eff.config
+    projs = [getattr(ly, p) for ly in eff.layers for p in PROJ_NAMES]
+    max_k_raw = max(p.n_cols for p in projs)
+    max_k_pad = ((max_k_raw + cfg.group_size - 1) // cfg.group_size) * cfg.group_size
+    max_k = max(256, max_k_pad)
+    max_rows = max(256, max(p.n_rows for p in projs))
+    beat_bits = max(64, 2 * cfg.lanes)
+
+    arena = build_m0_ddr_arena(eff)
+    need_b = max(arena.total_footprint_bytes, extra_footprint_bytes)
+    ram_needed = ((need_b + 0x10_0000 - 1) // 0x10_0000) * 0x10_0000
+    main_ram_size = max(0x40_0000, ram_needed)
+
+    with open_backend(
+        backend,
+        rows=rows,
+        lanes=cfg.lanes,
+        group_size=cfg.group_size,
+        beat_bits=beat_bits,
+        max_k=max_k,
+        max_rows=max_rows,
+        main_ram_size=main_ram_size,
+        ram_init=ram_init,
+        rand_reset_seed=rand_reset_seed,
+        ram_wait_jitter_seed=ram_wait_jitter_seed,
+        board_uri=board_uri,
+        csr_json=csr_json,
+    ) as drv:
+        yield drv
+
+
+class HybridM1Runner:
+    """Stages M1 ternary weights in DDR once and executes hybrid decoding via AccelDriver."""
+
+    def __init__(
+        self,
+        model: M1Model,
+        driver: AccelDriver,
+        *,
+        max_layers: int | None = None,
+        hw_max_rows: int | None = None,
+        clk_freq_hz: float | None = None,
+        verify_weights: bool = False,
+        ddr_manifest: Path | str | None = None,
+        container_crc: TTapeChecksumSummary | None = None,
+    ) -> None:
+        self.model = slice_m1_model(model, max_layers=max_layers)
+        self.driver = driver
+        self.hw_max_rows = hw_max_rows
+        self.clk_freq_hz = (
+            float(clk_freq_hz)
+            if clk_freq_hz is not None
+            else driver.async_driver.layout.clk_freq_hz
+        )
+        self.forward_steps: int = 0
+        self.gemv_calls: int = 0
+        self.total_cycles: int = 0
+        self.total_bus_beats: int = 0
+        self.total_bytes_moved: int = 0
+
+        if ddr_manifest is not None:
+            self.weight_load_report, _ = report_from_ddr_manifest(self.model, ddr_manifest)
+        else:
+            self.weight_load_report = stage_m0_model_to_ddr(
+                self.model,
+                driver,
+                verify=verify_weights,
+                container_crc=container_crc,
+            )
+        self._staged: dict[str, StagedProjection] = self.weight_load_report.projections
+        self.act_addr: int = self.weight_load_report.act_addr
+        self.out_addr: int = self.weight_load_report.out_addr
+
+    def _gemv_hw(
+        self,
+        layer_idx: int,
+        proj_name: str,
+        packed: PackedTernaryTensor,
+        x_q: np.ndarray,
+    ) -> np.ndarray:
+        key = f"layers.{layer_idx}.{proj_name}"
+        slot = self._staged[key]
+
+        n_groups = (packed.n_cols + packed.group_size - 1) // packed.group_size
+        k_pad = n_groups * packed.group_size
+        x_pad = np.pad(x_q, (0, k_pad - packed.n_cols))
+        self.driver.dma_write(self.act_addr, x_pad.tobytes())
+
+        row_limit = packed.n_rows if self.hw_max_rows is None else self.hw_max_rows
+        chunk_rows = max(16, (row_limit // 16) * 16) if row_limit >= 16 else max(1, row_limit)
+        row_w_bytes = slot.w_bytes // packed.n_rows
+        row_s_bytes = slot.s_bytes // packed.n_rows
+
+        for r0 in range(0, packed.n_rows, chunk_rows):
+            r_cnt = min(chunk_rows, packed.n_rows - r0)
+            self.driver.launch(
+                num_rows=r_cnt,
+                k_cols=packed.n_cols,
+                group_size=packed.group_size,
+                shift=packed.shift,
+                weight_addr=slot.w_addr + r0 * row_w_bytes,
+                scale_addr=slot.s_addr + r0 * row_s_bytes,
+                act_addr=self.act_addr,
+                out_addr=self.out_addr + r0 * 4,
+                act_scale=1.0,
+                req_enable=False,
+            )
+            self.driver.wait()
+            pm = self.driver.perf(clk_freq_hz=self.clk_freq_hz)
+            self.gemv_calls += 1
+            self.total_cycles += pm.cycles
+            self.total_bus_beats += pm.bus_beats
+            self.total_bytes_moved += pm.bytes_moved
+
+        raw_out = self.driver.dma_read(self.out_addr, packed.n_rows * 4)
+        return np.frombuffer(raw_out, dtype="<i4").astype(np.int64)
+
+    def forward_token(
+        self,
+        token_id: int,
+        pos: int,
+        kv_cache: M1KVCache,
+        trace_hook: TraceHook | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Run one hybrid M1 decode step (`TernaryAccel` GEMVs + host norms/RoPE/GQA/SubLN)."""
+        logits, final_hidden = forward_m1_token(
+            self.model,
+            token_id,
+            pos,
+            kv_cache,
+            mode="integer",
+            gemv_fn=self._gemv_hw,
+            trace_hook=trace_hook,
+        )
+        self.forward_steps += 1
+        return logits, final_hidden
+
+    def summary(
+        self,
+        prompt_tokens: Sequence[int],
+        generated_tokens: Sequence[int],
+    ) -> HybridDecodeSummary:
+        cpt = (
+            float(self.total_cycles) / float(self.forward_steps) if self.forward_steps > 0 else 0.0
+        )
+        util = (
+            float(self.total_bus_beats) / float(self.total_cycles) if self.total_cycles > 0 else 0.0
+        )
+        mb_s = (
+            (float(self.total_bytes_moved) * self.clk_freq_hz) / (float(self.total_cycles) * 1e6)
+            if self.total_cycles > 0
+            else 0.0
+        )
+        return HybridDecodeSummary(
+            backend_clk_hz=self.clk_freq_hz,
+            prompt_tokens=tuple(int(t) for t in prompt_tokens),
+            generated_tokens=tuple(int(t) for t in generated_tokens),
+            forward_steps=self.forward_steps,
+            gemv_calls=self.gemv_calls,
+            total_cycles=self.total_cycles,
+            cycles_per_token=round(cpt, 2),
+            total_bus_beats=self.total_bus_beats,
+            bus_utilization=round(util, 6),
+            total_bytes_moved=self.total_bytes_moved,
+            mb_per_sec=round(mb_s, 4),
+        )
+
+    def generate_greedy(
+        self,
+        prompt_tokens: Sequence[int],
+        max_new_tokens: int,
+        *,
+        on_token: Callable[[int], None] | None = None,
+        trace_hook: TraceHook | None = None,
+    ) -> tuple[list[int], np.ndarray, np.ndarray, HybridDecodeSummary]:
+        if not prompt_tokens:
+            raise ValueError("[setun.runtime.m1_runner] prompt_tokens must be non-empty.")
+        if max_new_tokens < 0:
+            raise ValueError(
+                f"[setun.runtime.m1_runner] max_new_tokens must be >= 0, got {max_new_tokens}."
+            )
+
+        kv_cache = M1KVCache.empty(self.model.config)
+        pos = 0
+        logits = np.zeros(self.model.config.vocab_size, dtype=np.float32)
+        hidden = np.zeros(self.model.config.d_model, dtype=np.float32)
+
+        for tok in prompt_tokens:
+            logits, hidden = self.forward_token(
+                int(tok), pos=pos, kv_cache=kv_cache, trace_hook=trace_hook
+            )
+            pos += 1
+
+        generated: list[int] = []
+        for _ in range(max_new_tokens):
+            next_tok = greedy_argmax(logits)
+            generated.append(next_tok)
+            if on_token is not None:
+                on_token(next_tok)
+            if pos < self.model.config.max_seq_len and len(generated) < max_new_tokens:
+                logits, hidden = self.forward_token(
+                    next_tok, pos=pos, kv_cache=kv_cache, trace_hook=trace_hook
+                )
+                pos += 1
+
+        return generated, logits, hidden, self.summary(prompt_tokens, generated)
+
+
+def run_m1_greedy(
+    model: M1Model,
+    *,
+    backend: str = "ref",
+    prompt_tokens: Sequence[int] = (1,),
+    max_new_tokens: int = 16,
+    max_layers: int | None = None,
+    hw_max_rows: int | None = None,
+    clk_freq_hz: float | None = None,
+    rand_reset_seed: int | None = None,
+    ram_wait_jitter_seed: int = 0,
+    board_uri: str | None = None,
+    csr_json: Path | str | None = None,
+    verify_weights: bool | None = None,
+    ddr_manifest: Path | str | None = None,
+    on_token: Callable[[int], None] | None = None,
+    trace_hook: TraceHook | None = None,
+) -> tuple[list[int], np.ndarray, np.ndarray, HybridDecodeSummary]:
+    """Open `backend`, stage M1 weights once, and run greedy hybrid token generation."""
+    eff = slice_m1_model(model, max_layers=max_layers)
+    do_verify = (backend == "board") if verify_weights is None else bool(verify_weights)
+    preload_bin: Path | None = None
+    preload_foot = 0
+    if ddr_manifest is not None:
+        rep_pre, preload_bin = report_from_ddr_manifest(eff, ddr_manifest)
+        preload_foot = rep_pre.total_footprint_bytes
+
+    with open_m1_backend(
+        eff,
+        backend,
+        ram_init=preload_bin if backend in ("ref", "sim") else None,
+        extra_footprint_bytes=preload_foot,
+        rand_reset_seed=rand_reset_seed,
+        ram_wait_jitter_seed=ram_wait_jitter_seed,
+        board_uri=board_uri,
+        csr_json=csr_json,
+    ) as drv:
+        runner = HybridM1Runner(
+            eff,
+            drv,
+            hw_max_rows=hw_max_rows,
+            clk_freq_hz=clk_freq_hz,
+            verify_weights=do_verify,
+            ddr_manifest=ddr_manifest,
+        )
+        return runner.generate_greedy(
+            prompt_tokens=prompt_tokens,
+            max_new_tokens=max_new_tokens,
+            on_token=on_token,
+            trace_hook=trace_hook,
+        )

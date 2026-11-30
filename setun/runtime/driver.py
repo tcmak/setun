@@ -27,9 +27,9 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
-from setun.ref.format import PackedTernaryTensor
+from setun.ref.format import PackedTernaryTensor, unpack_ternary_tensor
 from setun.ref.m0 import ternary_matvec_integer
-from setun.ref.ops import requantize_int8
+from setun.ref.ops import requantize_int8, tile_gemv_fast
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CSR_JSON = REPO_ROOT / "reports" / "csr.json"
@@ -73,7 +73,12 @@ class CSRRegSpec:
 class CSRLayout:
     """Register & memory map loaded from LiteX csr.json (`reports/csr.json`)."""
 
-    def __init__(self, csr_json_path: Path = DEFAULT_CSR_JSON) -> None:
+    def __init__(
+        self,
+        csr_json_path: Path = DEFAULT_CSR_JSON,
+        *,
+        main_ram_size_override: int | None = None,
+    ) -> None:
         raw = json.loads(csr_json_path.read_text(encoding="utf-8"))
         self.registers: dict[str, CSRRegSpec] = {}
         self.short_aliases: dict[str, str] = {}
@@ -91,7 +96,11 @@ class CSRLayout:
         mems = raw.get("memories", {})
         main_ram = mems.get("main_ram", {"base": 0x4000_0000, "size": 0x0040_0000})
         self.main_ram_base: int = int(main_ram["base"])
-        self.main_ram_size: int = int(main_ram["size"])
+        self.main_ram_size: int = (
+            int(main_ram_size_override)
+            if main_ram_size_override is not None
+            else int(main_ram["size"])
+        )
         consts = raw.get("constants", {})
         self.clk_freq_hz: float = float(consts.get("config_clock_frequency") or 1_000_000)
 
@@ -265,6 +274,11 @@ class RefBusBackend:
         self.max_rows = max_rows
         self._ram = bytearray(self.layout.main_ram_size)
         self._csrs: dict[int, int] = {}
+        self._unpack_cache: dict[
+            tuple[int, int, int, int, int],
+            tuple[np.ndarray, np.ndarray, int, int],
+        ] = {}
+        self._cache_max_end: int = 0
         self._init_csrs()
 
     def _reg_addr(self, name: str) -> int:
@@ -289,6 +303,15 @@ class RefBusBackend:
             self.group_size & 0xFFFF
         )
         self._csrs[self._reg_addr("req_cfg")] = 1
+
+    def _invalidate_ram_range(self, addr: int, n_bytes: int) -> None:
+        if not self._unpack_cache or addr >= self._cache_max_end:
+            return
+        end = addr + n_bytes
+        stale = [k for k, (_, _, lo, hi) in self._unpack_cache.items() if addr < hi and lo < end]
+        for k in stale:
+            del self._unpack_cache[k]
+        self._cache_max_end = max((hi for _, _, _, hi in self._unpack_cache.values()), default=0)
 
     def _ram_slice(self, addr: int, n_bytes: int) -> slice:
         off = addr - self.layout.main_ram_base
@@ -335,27 +358,69 @@ class RefBusBackend:
         trit_bytes = num_rows * (k_pad // 4)
         scale_bytes = num_rows * n_groups * 2
 
-        packed_trits = np.frombuffer(
-            bytes(self._ram[self._ram_slice(w_addr, trit_bytes)]), dtype=np.uint8
-        ).copy()
-        scales_u16 = (
-            np.frombuffer(bytes(self._ram[self._ram_slice(s_addr, scale_bytes)]), dtype="<u2")
-            .copy()
-            .reshape(num_rows, n_groups)
-        )
         acts_i8 = np.frombuffer(
-            bytes(self._ram[self._ram_slice(a_addr, k_cols)]), dtype=np.int8
+            memoryview(self._ram)[self._ram_slice(a_addr, k_cols)], dtype=np.int8
         ).copy()
 
-        proj = PackedTernaryTensor(
-            packed_trits=packed_trits,
-            scales=scales_u16,
-            n_rows=num_rows,
-            n_cols=k_cols,
-            group_size=self.group_size,
-            shift=shift,
-        )
-        wide = ternary_matvec_integer(proj, acts_i8, lanes=self.lanes)
+        if num_rows * k_cols >= 16384 and k_cols % self.group_size == 0:
+            ck = (w_addr, s_addr, num_rows, k_cols, shift)
+            cached = self._unpack_cache.get(ck)
+            if cached is None:
+                packed_trits = np.frombuffer(
+                    memoryview(self._ram)[self._ram_slice(w_addr, trit_bytes)],
+                    dtype=np.uint8,
+                ).copy()
+                scales_u16 = (
+                    np.frombuffer(
+                        memoryview(self._ram)[self._ram_slice(s_addr, scale_bytes)],
+                        dtype="<u2",
+                    )
+                    .copy()
+                    .reshape(num_rows, n_groups)
+                )
+                proj = PackedTernaryTensor(
+                    packed_trits=packed_trits,
+                    scales=scales_u16,
+                    n_rows=num_rows,
+                    n_cols=k_cols,
+                    group_size=self.group_size,
+                    shift=shift,
+                )
+                w_unp, s_unp, _ = unpack_ternary_tensor(proj)
+                lo = min(w_addr, s_addr)
+                hi = max(w_addr + trit_bytes, s_addr + scale_bytes)
+                self._unpack_cache[ck] = (w_unp, s_unp, lo, hi)
+                if hi > self._cache_max_end:
+                    self._cache_max_end = hi
+            else:
+                w_unp, s_unp, _, _ = cached
+            wide = tile_gemv_fast(
+                w_unp,
+                acts_i8,
+                s_unp,
+                group_size=self.group_size,
+                lanes=self.lanes,
+                rows=self.rows,
+                shift=shift,
+            )
+        else:
+            packed_trits = np.frombuffer(
+                bytes(self._ram[self._ram_slice(w_addr, trit_bytes)]), dtype=np.uint8
+            ).copy()
+            scales_u16 = (
+                np.frombuffer(bytes(self._ram[self._ram_slice(s_addr, scale_bytes)]), dtype="<u2")
+                .copy()
+                .reshape(num_rows, n_groups)
+            )
+            proj = PackedTernaryTensor(
+                packed_trits=packed_trits,
+                scales=scales_u16,
+                n_rows=num_rows,
+                n_cols=k_cols,
+                group_size=self.group_size,
+                shift=shift,
+            )
+            wide = ternary_matvec_integer(proj, acts_i8, lanes=self.lanes)
 
         req_enable = bool((ctrl_val >> 3) & 0x1)
         req_sym = bool((ctrl_val >> 4) & 0x1)
@@ -406,6 +471,7 @@ class RefBusBackend:
             <= addr
             < self.layout.main_ram_base + self.layout.main_ram_size
         ):
+            self._invalidate_ram_range(addr, 4)
             self._ram[self._ram_slice(addr, 4)] = struct.pack("<I", val)
             return
         self._csrs[addr] = val
@@ -419,9 +485,22 @@ class RefBusBackend:
                 self._execute_launch(val)
 
     async def read_words(self, addr: int, count: int) -> list[int]:
+        n_bytes = 4 * count
+        ram_end = self.layout.main_ram_base + self.layout.main_ram_size
+        if count > 0 and self.layout.main_ram_base <= addr and addr + n_bytes <= ram_end:
+            mv = memoryview(self._ram)[self._ram_slice(addr, n_bytes)]
+            return [int(x) for x in np.frombuffer(mv, dtype="<u4")]
         return [await self.read32(addr + 4 * i) for i in range(count)]
 
     async def write_words(self, addr: int, words: Sequence[int]) -> None:
+        n_words = len(words)
+        n_bytes = 4 * n_words
+        ram_end = self.layout.main_ram_base + self.layout.main_ram_size
+        if n_words > 0 and self.layout.main_ram_base <= addr and addr + n_bytes <= ram_end:
+            self._invalidate_ram_range(addr, n_bytes)
+            arr = np.asarray(words, dtype="<u4")
+            self._ram[self._ram_slice(addr, n_bytes)] = arr.tobytes()
+            return
         for i, w in enumerate(words):
             await self.write32(addr + 4 * i, int(w))
 
@@ -1268,6 +1347,9 @@ def open_backend(
             yield board_drv
         return
     if backend == "ref":
+        ref_layout = (
+            CSRLayout(main_ram_size_override=main_ram_size) if main_ram_size != 0x400000 else None
+        )
         ref_bus = RefBusBackend(
             rows=rows,
             lanes=lanes,
@@ -1275,7 +1357,11 @@ def open_backend(
             beat_bits=beat_bits,
             max_k=max_k,
             max_rows=max_rows,
+            csr_layout=ref_layout,
         )
+        if ram_init is not None:
+            init_raw = Path(ram_init).read_bytes()
+            ref_bus._ram[: len(init_raw)] = init_raw
         yield AccelDriver(AsyncAccelDriver(ref_bus, csr_layout=ref_bus.layout))
         return
 

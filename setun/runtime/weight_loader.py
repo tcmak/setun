@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,7 @@ from setun.ref.format import (
     _header_fnv1a_32,
 )
 from setun.ref.m0 import M0Model, load_m0_model
+from setun.ref.m1 import M1Model, load_m1_model
 
 if TYPE_CHECKING:
     from setun.runtime.driver import AccelDriver
@@ -220,8 +222,44 @@ def verify_ttape_container(ttape_path: Path | str) -> TTapeChecksumSummary:
     )
 
 
+def is_m1_ttape(ttape_path: Path | str) -> bool:
+    """Inspect Section 0x0101 JSON metadata to detect a Track A M1 `.ttape` container."""
+    path = Path(ttape_path)
+    with path.open("rb") as fh:
+        hdr = fh.read(HEADER_STRUCT.size)
+        if len(hdr) < HEADER_STRUCT.size:
+            return False
+        magic, _, _, _, sec_count, _, _, _, _ = HEADER_STRUCT.unpack(hdr)
+        if magic != MAGIC:
+            return False
+        for _ in range(sec_count):
+            sh = fh.read(SECTION_HEADER_STRUCT.size)
+            if len(sh) < SECTION_HEADER_STRUCT.size:
+                return False
+            tag, _, slen, _ = SECTION_HEADER_STRUCT.unpack(sh)
+            if tag == 0x0004:
+                m_buf = fh.read(slen)
+                m_off = 0
+                m_fields: list[bytes] = []
+                for _ in range(5):
+                    (flen,) = struct.unpack_from("<H", m_buf, m_off)
+                    m_off += 2
+                    m_fields.append(m_buf[m_off : m_off + flen])
+                    m_off += flen
+                qp = json.loads(m_fields[3].decode("utf-8"))
+                return "config" not in qp
+            fh.seek(slen, 1)
+    return False
+
+
+def load_any_ttape_model(ttape_path: Path | str) -> M0Model | M1Model:
+    """Load either an M1Model (`setun.m1.v1`) or an M0Model from `ttape_path`."""
+    path = Path(ttape_path)
+    return load_m1_model(path) if is_m1_ttape(path) else load_m0_model(path)
+
+
 def build_m0_ddr_arena(
-    model: M0Model,
+    model: M0Model | M1Model,
     *,
     base_addr: int = 0x4000_0000,
     max_ram_bytes: int | None = None,
@@ -287,7 +325,7 @@ def build_m0_ddr_arena(
 
     arena_bytes = bytes(buf)
     return DDRWeightArena(
-        model_name=model.config.name,
+        model_name=str(getattr(model.config, "name", getattr(model.config, "model_type", "m1"))),
         base_addr=base_addr,
         arena_bytes=arena_bytes,
         arena_fnv1a_32=_fnv1a_32(arena_bytes),
@@ -317,7 +355,7 @@ def _localize_ddr_mismatch(arena: DDRWeightArena, readback: bytes) -> str:
 
 
 def stage_m0_model_to_ddr(
-    model: M0Model,
+    model: M0Model | M1Model,
     driver: AccelDriver,
     *,
     verify: bool = False,
@@ -383,7 +421,7 @@ def load_ttape_to_ddr(
     """Verify .ttape FNV-1a checksums, stream weights to board DDR, and verify DDR readback."""
     path = Path(ttape_path)
     crc = verify_ttape_container(path)
-    model = load_m0_model(path)
+    model = load_any_ttape_model(path)
     return stage_m0_model_to_ddr(model, driver, verify=verify, container_crc=crc)
 
 
@@ -424,7 +462,7 @@ def export_ttape_sd_image(
 
     t0 = time.perf_counter()
     crc = verify_ttape_container(src)
-    model = load_m0_model(src)
+    model = load_any_ttape_model(src)
     arena = build_m0_ddr_arena(model, base_addr=base_addr, max_ram_bytes=max_ram_bytes)
 
     bin_path = out / f"{src.stem}.ddr.bin"
@@ -475,3 +513,56 @@ def export_ttape_sd_image(
         mb_per_sec=round(mb_s, 4),
         uboot_fatload_cmd=fatload_cmd,
     )
+
+
+def report_from_ddr_manifest(
+    model: M0Model | M1Model,
+    manifest_path: Path | str,
+) -> tuple[WeightLoadReport, Path | None]:
+    """Build a WeightLoadReport from a preloaded SD/DDR `.ddr.json` manifest without DMA writes."""
+    m_path = Path(manifest_path)
+    bin_candidate = m_path.with_suffix(".bin")
+    if bin_candidate.exists():
+        manifest = verify_ttape_sd_image(bin_candidate, m_path)
+        bin_out: Path | None = bin_candidate
+    else:
+        manifest = json.loads(m_path.read_text(encoding="utf-8"))
+        bin_out = None
+
+    proj_map = manifest["projections"]
+    assert isinstance(proj_map, dict)
+    staged: dict[str, StagedProjection] = {}
+    for l_idx, layer in enumerate(model.layers):
+        for p_name in PROJ_NAMES:
+            key = f"layers.{l_idx}.{p_name}"
+            entry = proj_map[key]
+            staged[key] = StagedProjection(
+                name=key,
+                w_addr=int(str(entry["w_addr"]), 16),
+                w_bytes=int(entry["w_bytes"]),
+                w_fnv1a_32=int(str(entry["w_fnv1a_32"]), 16),
+                s_addr=int(str(entry["s_addr"]), 16),
+                s_bytes=int(entry["s_bytes"]),
+                s_fnv1a_32=int(str(entry["s_fnv1a_32"]), 16),
+                proj=getattr(layer, p_name),
+            )
+
+    report = WeightLoadReport(
+        model_name=str(manifest["model_name"]),
+        base_addr=int(str(manifest["base_addr"]), 16),
+        arena_size_bytes=int(manifest["arena_size_bytes"]),
+        total_footprint_bytes=int(manifest["total_footprint_bytes"]),
+        act_addr=int(str(manifest["act_addr"]), 16),
+        out_addr=int(str(manifest["out_addr"]), 16),
+        header_fnv1a_32=int(str(manifest["header_fnv1a_32"]), 16),
+        artifact_id_fnv1a_64=int(str(manifest["artifact_id_fnv1a_64"]), 16),
+        arena_fnv1a_32=int(str(manifest["arena_fnv1a_32"]), 16),
+        arena_fnv1a_64=int(str(manifest["arena_fnv1a_64"]), 16),
+        verified=bin_out is not None,
+        write_elapsed_s=0.0,
+        write_mb_per_sec=0.0,
+        verify_elapsed_s=0.0,
+        verify_mb_per_sec=0.0,
+        projections=staged,
+    )
+    return report, bin_out
