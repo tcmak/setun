@@ -43,6 +43,10 @@ __all__ = [
     "load_trace",
     "save_trace",
     "serialize_trace",
+    "M1Session",
+    "SessionTurnResult",
+    "argmax_sample",
+    "open_m1_session",
 ]
 
 from setun.runtime.m0_runner import (
@@ -50,6 +54,12 @@ from setun.runtime.m0_runner import (
     HybridM0Runner,
     open_m0_backend,
     run_m0_greedy,
+)
+from setun.runtime.session import (
+    M1Session,
+    SessionTurnResult,
+    argmax_sample,
+    open_m1_session,
 )
 from setun.runtime.trace import (
     TraceDiffResult,

@@ -522,18 +522,19 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 ## Phase 8: Runtime CLI, benchmarks, release
 
 ### 8.1 Runtime library (`AccelDriver`) [M] · *Track D*
-- **Do:** sessions, KV reset/continue, token streaming, argmax sampler in `setun/runtime/`.
+- **Do:** sessions (`M1Session`), KV `reset(keep_prefix)` / `continue_turn()`, incremental token & UTF-8 text streaming, deterministic `argmax_sample`, and precompiled DDR launch schedule (`--schedule` / `--turn`) in `setun/runtime/` and `setun run`.
 - **Accept:**
-  - [ ] multi-turn session reproduces golden model output for same token history
+  - [x] `8.1a`: multi-turn `M1Session` (including KV continuation & prefix reset) reproduces single-pass golden model output bit-exact for identical token history (`ref` & `sim`)
+  - [ ] `8.1b`: precompiled `M1LaunchSchedule` (`setun run --schedule`) & multi-turn `--turn` CLI produce bit-exact tokens vs dynamic runner
 
 ### 8.2 [REMOVED — Out of Scope per Boundary Invariant]
 - **Note:** HTTP/OpenAI model servers (`/v1/chat/completions`) are intentionally excluded from `setun` per Draft 0.4 invariants. `setun` provides strictly the hardware driver library (8.1) and terminal CLIs (`setun run | bench`).
 
 ### 8.3 Benchmark harness (`setun bench`) [M] · *Track D*
-- **Do:** `setun bench`: decode tok/s, prefill tok/s, time to first token, joules/token, perplexity vs reference runtime.
+- **Do:** `setun bench`: decode tok/s, prefill tok/s, time to first token (TTFT), joules/token (`--power-watts`), and perplexity vs reference runtime (JSON + Markdown).
 - **Accept:**
-  - [ ] reproducible with one command on sim and on board
-  - [ ] every result includes config hash (hwconfig + model + commit)
+  - [ ] Pre-board (`8.3a`): reproducible with one command on `ref` and Verilator `sim`; every result includes deterministic `config_hash` (`hwconfig + model + git_commit`)
+  - [ ] Silicon (`8.3b`): reproducible with one command on physical `board` with measured power once DE10-Nano arrives
 
 ### 8.4 Prefill performance [L] · *Track E*
 - **Do:** GEMM mode or batched tile for prefill.
