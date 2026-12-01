@@ -100,6 +100,6 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
     - [x] `8.1b` Precompiled DDR launch schedule (`M1LaunchSchedule`, `setun run --schedule`) & multi-turn `--turn` CLI execution eliminating per-step descriptor recomputation
   - [x] `8.2` *(Removed per Boundary Invariant)* — HTTP/OpenAI model servers excluded by design; `setun` ships strictly the hardware runtime library and `setun run | bench` CLIs
   - [ ] `8.3` Reproducible benchmark harness (`setun bench`)
-    - [ ] `8.3a` Pre-board (`ref` & Verilator `sim`): Single-command `setun bench` reporting decode `tok/s`, prefill `tok/s`, TTFT, optional `J/tok` (`--power-watts`), token NLL `perplexity` vs reference runtime, and deterministic `config_hash` (`hwconfig + model + git_commit`) in JSON & Markdown
+    - [x] `8.3a` Pre-board (`ref` & Verilator `sim`): Single-command `setun bench` reporting decode `tok/s`, prefill `tok/s`, TTFT, optional `J/tok` (`--power-watts`), token NLL `perplexity` vs reference runtime, and deterministic `config_hash` (`hwconfig + model + git_commit`) in JSON & Markdown
     - [ ] `8.3b` Silicon (`board`): Re-verify single-command `setun bench --backend board` with measured rail/wall power (`--power-watts`) once DE10-Nano arrives (`docs/results.md`)
 - **Track E — Prefill & GEMM Batching:** `4.9`, `8.4`.

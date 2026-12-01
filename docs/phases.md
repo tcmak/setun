@@ -533,7 +533,7 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 ### 8.3 Benchmark harness (`setun bench`) [M] · *Track D*
 - **Do:** `setun bench`: decode tok/s, prefill tok/s, time to first token (TTFT), joules/token (`--power-watts`), and perplexity vs reference runtime (JSON + Markdown).
 - **Accept:**
-  - [ ] Pre-board (`8.3a`): reproducible with one command on `ref` and Verilator `sim`; every result includes deterministic `config_hash` (`hwconfig + model + git_commit`)
+  - [x] Pre-board (`8.3a`): reproducible with one command on `ref` and Verilator `sim`; every result includes deterministic `config_hash` (`hwconfig + model + git_commit`)
   - [ ] Silicon (`8.3b`): reproducible with one command on physical `board` with measured power once DE10-Nano arrives
 
 ### 8.4 Prefill performance [L] · *Track E*

@@ -10,6 +10,11 @@ from pathlib import Path
 from setun import __version__
 from setun.ref.m0 import load_m0_model
 from setun.ref.m1 import load_m1_model
+from setun.runtime.bench import (
+    format_benchmark_json,
+    format_benchmark_markdown,
+    run_benchmark,
+)
 from setun.runtime.driver import add_backend_argument
 from setun.runtime.m0_runner import open_m0_backend, run_m0_greedy
 from setun.runtime.schedule import load_m1_schedule, save_m1_schedule
@@ -188,6 +193,88 @@ def build_parser() -> argparse.ArgumentParser:
         default=3,
         help="Number of surrounding ops to display on mismatch (default: 3)",
     )
+    bench_p = subparsers.add_parser(
+        "bench",
+        help="Reproducible decode/prefill/TTFT/J-per-tok/perplexity benchmark harness (8.3)",
+    )
+    bench_p.add_argument(
+        "model",
+        type=Path,
+        help="Path to M0 or M1 .ttape / .stm0 model file",
+    )
+    add_backend_argument(bench_p)
+    bench_p.add_argument(
+        "--prompt",
+        type=str,
+        default="1,2",
+        help="Comma-separated token IDs, or raw text when --tokenizer is provided",
+    )
+    bench_p.add_argument(
+        "--tokenizer",
+        type=Path,
+        default=None,
+        help="Optional HuggingFace tokenizer.json for text prompts",
+    )
+    bench_p.add_argument(
+        "--tokens",
+        type=int,
+        default=4,
+        help="Number of greedy tokens to decode (default: 4)",
+    )
+    bench_p.add_argument(
+        "--max-layers",
+        type=int,
+        default=None,
+        help="Optional M1 layer slice for smoke/RTL sim runs",
+    )
+    bench_p.add_argument(
+        "--clk-mhz",
+        type=float,
+        default=None,
+        help="Override nominal clock frequency (MHz) for cycle-projected tok/s & TTFT",
+    )
+    bench_p.add_argument(
+        "--power-watts",
+        type=float,
+        default=None,
+        help="Optional measured board/rail power (W) to compute joules/token",
+    )
+    bench_p.add_argument(
+        "--schedule",
+        type=Path,
+        default=None,
+        help="Optional precompiled M1 .sched.json descriptor schedule",
+    )
+    bench_p.add_argument(
+        "--ddr-manifest",
+        type=Path,
+        default=None,
+        help="Optional pre-loaded DDR manifest JSON",
+    )
+    bench_p.add_argument(
+        "--verify-weights",
+        action="store_true",
+        default=None,
+        help="Force DDR readback FNV-1a verification",
+    )
+    bench_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON benchmark record to stdout instead of Markdown table",
+    )
+    bench_p.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Write JSON benchmark artifact to path",
+    )
+    bench_p.add_argument(
+        "--md-out",
+        type=Path,
+        default=None,
+        help="Write Markdown benchmark report to path",
+    )
+
     return parser
 
 
@@ -428,6 +515,49 @@ def _cmd_load_weights(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_bench(args: argparse.Namespace) -> int:
+    tok = HFTokenizerLite.from_file(args.tokenizer) if args.tokenizer is not None else None
+    if tok is not None:
+        prompt_ids = tok.encode(args.prompt, add_bos=True)
+    else:
+        raw_parts = [p.strip() for p in args.prompt.split(",") if p.strip()]
+        prompt_ids = [int(p) for p in raw_parts]
+
+    clk_hz = args.clk_mhz * 1e6 if args.clk_mhz is not None else None
+    res = run_benchmark(
+        args.model,
+        backend=args.backend,
+        prompt_tokens=prompt_ids,
+        max_new_tokens=args.tokens,
+        max_layers=args.max_layers,
+        clk_freq_hz=clk_hz,
+        power_watts=args.power_watts,
+        schedule=args.schedule,
+        board_uri=args.board_uri,
+        csr_json=args.csr_json,
+        verify_weights=args.verify_weights,
+        ddr_manifest=args.ddr_manifest,
+    )
+    js_str = format_benchmark_json(res)
+    md_str = format_benchmark_markdown(res)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(js_str, encoding="utf-8")
+    if args.md_out is not None:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text(md_str, encoding="utf-8")
+
+    sys.stdout.write(js_str if args.json else md_str)
+    print(
+        f"[setun bench] config_hash={res.config_hash} backend={res.backend} "
+        f"model={res.model_name} hw_decode_tok/s={res.hw_decode_tok_per_s:.4f} "
+        f"hw_ttft_ms={res.hw_ttft_ms:.4f} ppl={res.hw_perplexity:.4f} "
+        f"bit_exact={res.bit_exact_vs_ref_int}",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -437,6 +567,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_diff(args)
     if args.command == "load-weights":
         return _cmd_load_weights(args)
+    if args.command == "bench":
+        return _cmd_bench(args)
     parser.print_help()
     return 0
 

@@ -53,8 +53,18 @@ __all__ = [
     "compile_m1_schedule",
     "load_m1_schedule",
     "save_m1_schedule",
+    "BenchmarkResult",
+    "format_benchmark_json",
+    "format_benchmark_markdown",
+    "run_benchmark",
 ]
 
+from setun.runtime.bench import (
+    BenchmarkResult,
+    format_benchmark_json,
+    format_benchmark_markdown,
+    run_benchmark,
+)
 from setun.runtime.m0_runner import (
     HybridDecodeSummary,
     HybridM0Runner,
