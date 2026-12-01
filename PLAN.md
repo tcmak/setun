@@ -89,6 +89,8 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
     - [x] `7.3c` Pre-board DRAM bridge & host-link gap closure (`setun/soc/bridges.py`): replace single-beat `f2sdram` (`burstcount=1`) in `targets/de10nano.py` with pipelined `WishboneBurstToAvalonMM` and single-command `LiteDRAMWishbone2Native` path in `targets/ecpix5.py` with pipelined `WishboneBurstToLiteDRAM` + unified `attach_ternary_accel()` helper; verify `≥ 70%` bus utilization under 20-cycle DRAM latency + wait-states in Verilator; add generic Linux `/dev/mem` (`DevMemBackend`) + U-Boot `bridge_enable_handoff` / `mem=512M` bring-up contract
     - [ ] `7.3b` Silicon (`board`): Measure sustained DDR streaming utilization `≥ 70%` on physical FPGA
   - [ ] `7.4` Live terminal text generation (`setun run --prompt --tokenizer`, 5 prompts × 64 greedy tokens bit-exact vs. `1.5b` golden)
+    - [x] `7.4a` Pre-board (`ref` CLI / `AccelDriver`): `320/320` greedy tokens & streamed text verified bit-exact across all 5 canonical prompts (`45.56M` cycles/step = `~2.2 tok/s` projected at `100 MHz` `R=4, L=64`)
+    - [ ] `7.4b` Silicon (`board`): Verify `320/320` greedy tokens on physical FPGA via `setun run --backend board`
   - [ ] `7.5` & `7.6` Silicon 1-hour stability soak, hardware perplexity parity, and `tok/s` vs. roofline bandwidth report
 - **Track B — Full Decoder on Chip with Command Sequencer (Gate 4):** `4.1`–`4.8`, `4.10`, `4.11`.
 - **Track C — Hardware Command-Schedule Emitter `setun pack-schedule | inspect` (Gate 5):** Lower `.ttape` layer graphs into static DMA/command-sequencer descriptor tables (`5.1`–`5.8`; strictly hardware descriptor packing, not a general host compiler).

@@ -152,13 +152,19 @@ class HFTokenizerLite:
 
     def decode(self, token_ids: list[int] | tuple[int, ...]) -> str:
         pieces: list[str] = []
+        byte_buf = bytearray()
         for tid in token_ids:
             if tid in (self.bos_id, self.eos_id):
                 continue
             tok = self.id_to_tok.get(int(tid), "")
             if len(tok) == 6 and tok.startswith("<0x") and tok.endswith(">"):
-                pieces.append(bytes([int(tok[3:5], 16)]).decode("latin-1"))
+                byte_buf.append(int(tok[3:5], 16))
             else:
+                if byte_buf:
+                    pieces.append(byte_buf.decode("utf-8", errors="replace"))
+                    byte_buf.clear()
                 pieces.append(tok)
+        if byte_buf:
+            pieces.append(byte_buf.decode("utf-8", errors="replace"))
         joined = "".join(pieces).replace(SPIECE_UNDERLINE, " ")
         return joined[1:] if (self.prepend_space and joined.startswith(" ")) else joined

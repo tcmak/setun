@@ -320,6 +320,12 @@ class RefBusBackend:
         off = addr - self.layout.main_ram_base
         return slice(off, off + n_bytes)
 
+    async def write_bytes(self, addr: int, data: bytes | bytearray | memoryview) -> None:
+        mv = memoryview(data).cast("B")
+        n = len(mv)
+        self._invalidate_ram_range(addr, n)
+        self._ram[self._ram_slice(addr, n)] = mv
+
     def _execute_launch(self, ctrl_val: int) -> None:
         cfg = self._csrs.get(self._reg_addr("cfg"), 0)
         shift = cfg & 0x3F
@@ -580,6 +586,10 @@ class AsyncAccelDriver:
             return
         rem = len(raw) % 4
         padded = raw if rem == 0 else raw + (b"\x00" * (4 - rem))
+        write_bytes_fn = getattr(self.backend, "write_bytes", None)
+        if write_bytes_fn is not None:
+            await write_bytes_fn(addr, padded)
+            return
         words = np.frombuffer(padded, dtype="<u4").tolist()
         await self.backend.write_words(addr, words)
 

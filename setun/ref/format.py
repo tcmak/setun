@@ -73,7 +73,7 @@ class PackedTernaryTensor:
     shift: int = 0  # shared right-shift exponent (uint8)
 
 
-def _fnv1a_32(data: bytes) -> int:
+def _fnv1a_32_py(data: bytes | bytearray | memoryview) -> int:
     h = 0x811C9DC5
     for b in data:
         h ^= b
@@ -81,12 +81,100 @@ def _fnv1a_32(data: bytes) -> int:
     return h
 
 
-def _fnv1a_64(data: bytes) -> int:
+def _fnv1a_64_py(data: bytes | bytearray | memoryview) -> int:
     h = 0xCBF29CE484222325
     for b in data:
         h ^= b
         h = (h * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
     return h
+
+
+def _load_fast_fnv1a(cache_dir=None):
+    import ctypes
+    import hashlib
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if cc is None:  # pragma: no cover
+        return None
+    c_src = (
+        "#include <stdint.h>\n#include <stddef.h>\n"
+        "uint32_t fnv1a_32_buf(const uint8_t *p, size_t n) {"
+        " uint32_t h = 0x811C9DC5u;"
+        " for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x01000193u; }"
+        " return h; }\n"
+        "uint64_t fnv1a_64_buf(const uint8_t *p, size_t n) {"
+        " uint64_t h = 0xCBF29CE484222325ull;"
+        " for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x00000100000001B3ull; }"
+        " return h; }\n"
+    )
+    digest = hashlib.sha256(c_src.encode("utf-8")).hexdigest()[:12]
+    if cache_dir is None:
+        cache_dir = Path(__file__).resolve().parents[2] / "build" / ".fnv1a_cache"
+    else:
+        cache_dir = Path(cache_dir)
+    so_path = cache_dir / f"fnv1a_{digest}.so"
+    try:
+        if not so_path.exists():
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            pid = os.getpid()
+            tmp_c = cache_dir / f"fnv1a_{digest}_{pid}.c"
+            tmp_so = cache_dir / f"fnv1a_{digest}_{pid}.so"
+            tmp_c.write_text(c_src, encoding="utf-8")
+            try:
+                subprocess.run(
+                    [cc, "-O3", "-shared", "-fPIC", str(tmp_c), "-o", str(tmp_so)],
+                    check=True,
+                    capture_output=True,
+                )
+                os.replace(tmp_so, so_path)
+            finally:
+                tmp_c.unlink(missing_ok=True)
+                tmp_so.unlink(missing_ok=True)
+        lib = ctypes.CDLL(str(so_path))
+        lib.fnv1a_32_buf.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.fnv1a_32_buf.restype = ctypes.c_uint32
+        lib.fnv1a_64_buf.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.fnv1a_64_buf.restype = ctypes.c_uint64
+        return ctypes, lib
+    except Exception:  # pragma: no cover
+        return None
+
+
+_FAST_FNV1A = _load_fast_fnv1a()
+
+
+def _fnv1a_32(data: bytes | bytearray | memoryview) -> int:
+    mv = memoryview(data)
+    if not mv.c_contiguous:
+        return _fnv1a_32_py(mv.tobytes())
+    mv_b = mv.cast("B")
+    n = len(mv_b)
+    if n == 0:
+        return 0x811C9DC5
+    if _FAST_FNV1A is not None:
+        ctypes_mod, lib = _FAST_FNV1A
+        arr = np.frombuffer(mv_b, dtype=np.uint8)
+        return int(lib.fnv1a_32_buf(arr.ctypes.data_as(ctypes_mod.c_void_p), n))
+    return _fnv1a_32_py(mv_b)  # pragma: no cover
+
+
+def _fnv1a_64(data: bytes | bytearray | memoryview) -> int:
+    mv = memoryview(data)
+    if not mv.c_contiguous:
+        return _fnv1a_64_py(mv.tobytes())
+    mv_b = mv.cast("B")
+    n = len(mv_b)
+    if n == 0:
+        return 0xCBF29CE484222325
+    if _FAST_FNV1A is not None:
+        ctypes_mod, lib = _FAST_FNV1A
+        arr = np.frombuffer(mv_b, dtype=np.uint8)
+        return int(lib.fnv1a_64_buf(arr.ctypes.data_as(ctypes_mod.c_void_p), n))
+    return _fnv1a_64_py(mv_b)  # pragma: no cover
 
 
 def _header_fnv1a_32(hdr_bytes: bytes) -> int:

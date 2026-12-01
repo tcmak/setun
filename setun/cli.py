@@ -62,12 +62,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     run_p = subparsers.add_parser(
         "run",
-        help="Run hybrid M0 greedy decode across ref, sim, or board backends (Task 3.4)",
+        help="Run hybrid M0/M1 greedy decode across ref, sim, or board backends (Tasks 3.4 & 7.4)",
     )
     run_p.add_argument(
         "model",
         type=Path,
-        help="Path to M0 .ttape (TTAPE-extended v1.0) or .stm0 model file",
+        help="Path to M0/M1 .ttape (TTAPE-extended v1.0) or .stm0 model file",
     )
     add_backend_argument(run_p, default="ref")
     run_p.add_argument(
@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--prompt",
         type=str,
         default="1",
-        help="Comma-separated prompt token IDs (default: '1')",
+        help="Comma-separated token IDs, or raw text when --tokenizer is passed (default: '1')",
     )
     run_p.add_argument(
         "--clk-mhz",
@@ -215,8 +215,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             emitted_ids.append(tok_id)
             if tok is not None:
                 cur_text = tok.decode(emitted_ids)
-                sys.stdout.write(cur_text[len(prev_text) :])
-                prev_text = cur_text
+                safe_text = cur_text.rstrip("\ufffd")
+                if len(safe_text) > len(prev_text):
+                    sys.stdout.write(safe_text[len(prev_text) :])
+                    prev_text = safe_text
             else:
                 prefix = " " if len(emitted_ids) > 1 else ""
                 sys.stdout.write(f"{prefix}{tok_id}")
@@ -238,6 +240,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             on_token=_emit_m1,
             trace_hook=recorder,
         )
+        if tok is not None and emitted_ids:
+            final_text = tok.decode(emitted_ids)
+            if len(final_text) > len(prev_text):
+                sys.stdout.write(final_text[len(prev_text) :])
         print(flush=True)
         if args.trace is not None and recorder is not None:
             save_trace(args.trace, recorder.entries, metadata=recorder.metadata)

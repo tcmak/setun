@@ -8,6 +8,7 @@ or board physical addresses are hardcoded in `setun/runtime/`:
 
 from __future__ import annotations
 
+import copy
 import mmap
 import os
 import stat
@@ -15,11 +16,9 @@ import struct
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
-if TYPE_CHECKING:
-    from setun.runtime.driver import AccelDriver, CSRLayout
+from setun.runtime.driver import AccelDriver, AsyncAccelDriver, CSRLayout
 
 
 def _parse_int_param(params: dict[str, list[str]], key: str, default: int | None = None) -> int:
@@ -105,6 +104,14 @@ class DevMemBusBackend:
         mm, off = self._resolve_window(addr, count * 4)
         return list(struct.unpack_from(f"<{count}I", mm, off))
 
+    async def write_bytes(self, addr: int, data: bytes | bytearray | memoryview) -> None:
+        mv = memoryview(data).cast("B")
+        n = len(mv)
+        if n == 0:
+            return
+        mm, off = self._resolve_window(addr, n)
+        mm[off : off + n] = mv
+
     async def write_words(self, addr: int, words: Sequence[int]) -> None:
         n = len(words)
         if n == 0:
@@ -121,8 +128,6 @@ def open_devmem_driver(
     check_link: bool = True,
 ) -> Iterator[AccelDriver]:
     """Open an AccelDriver backed by DevMemBusBackend from a `devmem://` URI."""
-    from setun.runtime.driver import AccelDriver, AsyncAccelDriver, CSRLayout
-
     parsed = urlparse(uri)
     if parsed.scheme != "devmem" or not parsed.path:
         raise ValueError(f"[setun.runtime.devmem] Invalid devmem URI: {uri!r}")
@@ -132,11 +137,7 @@ def open_devmem_driver(
     csr_size = _parse_int_param(params, "csr_size", 0x10000)
     ram_size = _parse_int_param(params, "ram_size", layout.main_ram_size)
 
-    eff_layout = (
-        CSRLayout(main_ram_size_override=ram_size)
-        if ram_size != layout.main_ram_size and not layout.registers
-        else layout
-    )
+    eff_layout = copy.copy(layout)
     eff_layout.main_ram_size = ram_size
 
     backend = DevMemBusBackend(
