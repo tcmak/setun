@@ -1,11 +1,10 @@
-"""LambdaConcept ECPIX-5 (LFE5UM5G-85F) LiteX FPGA target (Tasks 6.2 & 6.3)."""
+"""LambdaConcept ECPIX-5 (LFE5UM5G-85F) LiteX FPGA target (Tasks 6.2, 6.3 & 7.3c)."""
 
 from __future__ import annotations
 
 import math
 
 from litedram.core.controller import ControllerSettings
-from litedram.frontend.wishbone import LiteDRAMWishbone2Native
 from litedram.modules import MT41K256M16
 from litedram.phy.ecp5ddrphy import ECP5DDRPHY
 from liteeth.phy.ecp5rgmii import LiteEthPHYRGMII
@@ -15,11 +14,10 @@ from litex.gen.genlib.misc import WaitTimer
 from litex.soc.cores.clock import ECP5PLL
 from litex.soc.integration.soc import SoCRegion
 from litex.soc.integration.soc_core import SoCCore
-from litex.soc.interconnect import wishbone
-from migen import ClockDomain, If, Instance, Module, Signal
+from migen import ClockDomain, Instance, Module, Signal
 from migen.genlib.resetsync import AsyncResetSynchronizer
 
-from setun.soc.ternary_accel import TernaryAccel
+from setun.soc.bridges import WishboneBurstToLiteDRAM, attach_ternary_accel
 
 _ECPIX5_IO = [
     ("clk100", 0, Pins("K23"), IOStandard("LVCMOS33")),
@@ -138,47 +136,6 @@ class _ECPIX5CRG(Module):
         platform.add_period_constraint(self.cd_sys2x.clk, 1e9 / (2 * sys_clk_freq))
 
 
-class _WishboneRegSlice(Module):
-    """1-stage registered Wishbone slice isolating InterconnectShared from LiteDRAM."""
-
-    def __init__(self, master: wishbone.Interface, slave: wishbone.Interface) -> None:
-        busy = Signal()
-        ack_r = Signal()
-        self.comb += master.ack.eq(ack_r)
-        self.sync += [
-            ack_r.eq(0),
-            If(
-                ~master.cyc,
-                busy.eq(0),
-                slave.cyc.eq(0),
-                slave.stb.eq(0),
-            )
-            .Elif(
-                busy,
-                If(
-                    slave.ack,
-                    busy.eq(0),
-                    slave.cyc.eq(master.cyc & (master.cti == 0b010)),
-                    slave.stb.eq(0),
-                    master.dat_r.eq(slave.dat_r),
-                    ack_r.eq(1),
-                ),
-            )
-            .Elif(
-                ~ack_r & master.cyc & master.stb,
-                busy.eq(1),
-                slave.cyc.eq(1),
-                slave.stb.eq(1),
-                slave.we.eq(master.we),
-                slave.sel.eq(master.sel),
-                slave.adr.eq(master.adr),
-                slave.dat_w.eq(master.dat_w),
-                slave.cti.eq(master.cti),
-                slave.bte.eq(master.bte),
-            ),
-        ]
-
-
 class SetunECPIX5SoC(SoCCore):
     def __init__(
         self,
@@ -233,27 +190,18 @@ class SetunECPIX5SoC(SoCCore):
                     + dram_module.geom_settings.rowbits
                     + dram_module.geom_settings.colbits
                 )
-                * self.sdram.controller.settings.phy.nranks
-                * self.sdram.controller.settings.phy.databits
-                // 8
+                - self.sdram.controller.settings.phy.nranks
+                - self.sdram.controller.settings.phy.databits // 8
             )
             self.bus.add_region(
                 "main_ram",
                 SoCRegion(origin=self.mem_map["main_ram"], size=sdram_size, mode="rwx"),
             )
-            wb_sdram = wishbone.Interface(
-                data_width=self.bus.data_width, address_width=32, addressing="word"
-            )
-            wb_sdram_reg = wishbone.Interface(
-                data_width=self.bus.data_width, address_width=32, addressing="word"
-            )
-            self.bus.add_slave(name="main_ram", slave=wb_sdram)
-            self.submodules.sdram_wb_reg = _WishboneRegSlice(wb_sdram, wb_sdram_reg)
-            self.submodules.wishbone_bridge = LiteDRAMWishbone2Native(
-                wishbone=wb_sdram_reg,
+            self.submodules.dram_bridge = WishboneBurstToLiteDRAM(
                 port=port,
                 base_address=self.bus.regions["main_ram"].origin,
             )
+            self.bus.add_slave(name="main_ram", slave=self.dram_bridge.bus)
 
         self.add_uartbone(baudrate=uartbone_baudrate)
         if with_etherbone:
@@ -263,7 +211,8 @@ class SetunECPIX5SoC(SoCCore):
             )
             self.add_etherbone(phy=self.ethphy, ip_address=etherbone_ip)
 
-        self.ternary_accel = TernaryAccel(
+        attach_ternary_accel(
+            self,
             rows=accel_rows,
             lanes=accel_lanes,
             group_size=accel_group_size,
@@ -271,4 +220,3 @@ class SetunECPIX5SoC(SoCCore):
             max_k=accel_max_k,
             max_rows=accel_max_rows,
         )
-        self.bus.add_master(name="ternary_accel_dma", master=self.ternary_accel.dma_wb)

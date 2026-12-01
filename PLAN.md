@@ -71,6 +71,8 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
 
 *(Boundary invariant: `setun` consumes strictly `.ttape` containers from `TernaryTape.jl` and never implements GGUF parsers, host language compilers, or HTTP/OpenAI model servers.)*
 
+*(Hardware portability invariant — avoiding $O(N)$ board-specific hacks: `setun` separates (1) one vendor-agnostic `TernaryAccel` RTL core (`0` DSPs, inferred BRAMs, Wishbone `CTI=0b010` bursts), (2) three reusable DRAM burst-protocol bridges in `setun/soc/bridges.py` (`WishboneBurstToAvalonMM` for Altera hard SDRAM/EMIF, `WishboneBurstToLiteDRAM` for LiteDRAM soft controllers, and `WishboneBurstToAXI4` for Phase 9 HBM2e/AXI), (3) data-driven host `BusBackend` transports (`UARTBone`, `Etherbone`, generic Linux `/dev/mem` `mmap`) parameterized strictly by `csr.json` + `ddr_manifest.json`, and (4) strictly two Tier-1 CI reference targets (`de10nano`, `ecpix5`) + `sim`, while exposing `attach_ternary_accel(soc, ...)` for any Bring-Your-Own card in upstream `litex-boards`.)*
+
 - **Track A — Real Dense Model (`M1`) on DDR Board (Gate 1 & Gate 7 / v0.1 Demo):**
   - [x] `1.1` `M1` checkpoint selection (`ADR-006`: `1bitLLM/bitnet_b1_58-large`) and standalone converter `scripts/hf_bitnet_to_ttape.py` (packing native 1.58-bit checkpoints into frozen `TTAPE v1.0` without modifying `third_party/TernaryTape`)
   - [x] `1.2` `M1` reference runtime baseline (`docs/baselines.md` with exact commit hashes, `tok/s`, and RAM)
@@ -84,6 +86,7 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
     - [ ] `7.2b` Silicon (`board`): Verify per-layer `M1` parity on physical FPGA (`--backend board`)
   - `7.3` DDR memory-system tuning (`≥ 70%` theoretical DDR bandwidth sustained during tile streaming):
     - [x] `7.3a` Pre-board (`sim` & DDR model): `256`/`128`-word bursts, 2-bank activation double-buffering (`ctrl.act_bank`), zero-DMA shared activation reuse (`ctrl.reuse_acts`), `97.65%` Verilator RTL util & `88.40%` DDR model (`docs/bandwidth_tuning.md`)
+    - [x] `7.3c` Pre-board DRAM bridge & host-link gap closure (`setun/soc/bridges.py`): replace single-beat `f2sdram` (`burstcount=1`) in `targets/de10nano.py` with pipelined `WishboneBurstToAvalonMM` and single-command `LiteDRAMWishbone2Native` path in `targets/ecpix5.py` with pipelined `WishboneBurstToLiteDRAM` + unified `attach_ternary_accel()` helper; verify `≥ 70%` bus utilization under 20-cycle DRAM latency + wait-states in Verilator; add generic Linux `/dev/mem` (`DevMemBackend`) + U-Boot `bridge_enable_handoff` / `mem=512M` bring-up contract
     - [ ] `7.3b` Silicon (`board`): Measure sustained DDR streaming utilization `≥ 70%` on physical FPGA
   - [ ] `7.4` Live terminal text generation (`setun run --prompt --tokenizer`, 5 prompts × 64 greedy tokens bit-exact vs. `1.5b` golden)
   - [ ] `7.5` & `7.6` Silicon 1-hour stability soak, hardware perplexity parity, and `tok/s` vs. roofline bandwidth report

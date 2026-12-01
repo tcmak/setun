@@ -1,4 +1,11 @@
-"""Terasic DE10-Nano (Intel Cyclone V SE 5CSEBA6U23I7) LiteX target (Tasks 6.2 & 6.3)."""
+"""Terasic DE10-Nano (Intel Cyclone V SE 5CSEBA6U23I7) LiteX target (Tasks 6.2, 6.3 & 7.3c).
+
+Hardware bring-up contract (Cyclone V HPS DDR3):
+  1. U-Boot must initialize the 1 GiB HPS DDR3 controller and run `bridge_enable_handoff`
+     (or Linux must clear `fpga2sdram` reset) before `TernaryAccel` issues DMA bursts.
+  2. Boot Linux with `mem=512M` so physical DDR `0x2000_0000..0x3FFF_FFFF` (`512 MiB`) is
+     reserved exclusively for Setun's `.ttape` arena and DMA buffers.
+"""
 
 from __future__ import annotations
 
@@ -7,11 +14,10 @@ from litex.build.generic_platform import IOStandard, Pins, Subsignal
 from litex.soc.cores.clock import CycloneVPLL
 from litex.soc.integration.soc import SoCRegion
 from litex.soc.integration.soc_core import SoCCore
-from litex.soc.interconnect import wishbone
-from migen import ClockDomain, ClockSignal, Constant, If, Instance, Module, Signal
+from migen import ClockDomain, Module
 from migen.genlib.resetsync import AsyncResetSynchronizer
 
-from setun.soc.ternary_accel import TernaryAccel
+from setun.soc.bridges import WishboneBurstToAvalonMM, attach_ternary_accel
 
 _DE10NANO_IO = [
     ("clk50", 0, Pins("V11"), IOStandard("3.3-V LVTTL")),
@@ -51,69 +57,6 @@ class _DE10NanoCRG(Module):
         platform.add_period_constraint(self.cd_sys.clk, 1e9 / sys_clk_freq)
 
 
-class _CycloneVHPSDDRBridge(Module):
-    """32-bit Wishbone slave bridging `0x40000000` (1 GiB) to Cyclone V `f2sdram` hard macro.
-
-    Hardware bring-up contract: on physical DE10-Nano silicon, the 1 GiB DDR3 controller is
-    owned by the ARM Cortex-A9 HPS. Preloader/U-Boot must initialize SDRAM and execute
-    `bridge_enable_handoff` (or Linux FPGA Manager must release the `fpga2sdram` reset)
-    before `TernaryAccel` issues DMA bursts; otherwise `o_waitrequest` remains asserted.
-    """
-
-    def __init__(self) -> None:
-        self.bus = wb = wishbone.Interface(data_width=32, address_width=30, addressing="word")
-        av_addr = Signal(30)
-        av_waitreq = Signal()
-        av_rdata = Signal(32)
-        av_rvalid = Signal()
-        av_read = Signal()
-        av_write = Signal()
-        rd_pending = Signal()
-        rd_aborted = Signal()
-
-        req = Signal()
-        self.comb += [
-            av_addr.eq(wb.adr[:28]),
-            req.eq(wb.cyc & wb.stb & ~wb.ack & ~rd_pending),
-            av_write.eq(req & wb.we),
-            av_read.eq(req & ~wb.we),
-        ]
-        self.sync += [
-            wb.ack.eq(0),
-            If(
-                rd_pending,
-                If(~wb.cyc, rd_aborted.eq(1)),
-                If(
-                    av_rvalid,
-                    rd_pending.eq(0),
-                    rd_aborted.eq(0),
-                    If(wb.cyc & ~rd_aborted, wb.dat_r.eq(av_rdata), wb.ack.eq(1)),
-                ),
-            )
-            .Elif(av_write & ~av_waitreq, wb.ack.eq(1))
-            .Elif(
-                av_read & ~av_waitreq,
-                If(av_rvalid, wb.dat_r.eq(av_rdata), wb.ack.eq(1)).Else(
-                    rd_pending.eq(1),
-                    rd_aborted.eq(0),
-                ),
-            ),
-        ]
-        self.specials += Instance(
-            "cyclonev_hps_interface_fpga2sdram",
-            i_clk=ClockSignal("sys"),
-            i_address=av_addr,
-            i_burstcount=Constant(1, 8),
-            i_byteenable=wb.sel,
-            i_read=av_read,
-            i_write=av_write,
-            i_writedata=wb.dat_w,
-            o_readdata=av_rdata,
-            o_readdatavalid=av_rvalid,
-            o_waitrequest=av_waitreq,
-        )
-
-
 class SetunDE10NanoSoC(SoCCore):
     def __init__(
         self,
@@ -141,14 +84,18 @@ class SetunDE10NanoSoC(SoCCore):
             ident_version=False,
         )
         self.submodules.crg = _DE10NanoCRG(platform, sys_clk_freq)
-        self.submodules.hps_ddr = _CycloneVHPSDDRBridge()
+        self.submodules.hps_ddr = WishboneBurstToAvalonMM(
+            address_bits=28,
+            instantiate_hps_macro=True,
+        )
         self.bus.add_slave(
             "main_ram",
             self.hps_ddr.bus,
             SoCRegion(origin=0x40000000, size=0x40000000, mode="rwx"),
         )
         self.add_uartbone(baudrate=uartbone_baudrate)
-        self.ternary_accel = TernaryAccel(
+        attach_ternary_accel(
+            self,
             rows=accel_rows,
             lanes=accel_lanes,
             group_size=accel_group_size,
@@ -156,4 +103,3 @@ class SetunDE10NanoSoC(SoCCore):
             max_k=accel_max_k,
             max_rows=accel_max_rows,
         )
-        self.bus.add_master(name="ternary_accel_dma", master=self.ternary_accel.dma_wb)

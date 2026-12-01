@@ -7,6 +7,7 @@ The task list catalogue that [PLAN.md](../PLAN.md) pulls from. PLAN.md decides w
 - The gates below are the draft phase gates. Season exits in PLAN.md take precedence.
 - Model rungs M0–M4 and the numerics profiles are defined in the [README](../README.md).
 - **Boundary Invariants (Draft 0.4):** `setun` consumes strictly `.ttape` containers from `TernaryTape.jl` and provides local terminal hardware CLIs (`setun run | diff | pack-schedule | inspect | bench`); it never implements GGUF parsers, general host compilers, or HTTP/OpenAI model servers.
+- **Hardware Portability Invariant:** Complexity scales with **3 DRAM bus protocols** (`Avalon-MM`, `LiteDRAMNative`, `AXI4` in `setun/soc/bridges.py`) and **data-driven `csr.json` / `hwconfig.json` host transports** (`UARTBone`, `Etherbone`, generic Linux `/dev/mem`), never $O(N)$ per-board hacks. `targets/` maintains strictly 2 Tier-1 reference cards (`de10nano`, `ecpix5`) + `sim`, while `attach_ternary_accel()` supports any upstream `litex-boards` target.
 
 ## Mapping from the first draft
 
@@ -495,6 +496,7 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 - **Do:** burst size, bank/row locality, double-buffered activations, DMA/compute overlap.
 - **Accept:**
   - [x] Pre-board (`sim` & DDR model): `256`/`128`-word bursts, 2-bank activation double-buffering (`ctrl.act_bank`), and zero-DMA activation reuse (`ctrl.reuse_acts`) sustain `97.65%` Verilator RTL bus util and `88.40%` modeled DDR bandwidth (`docs/bandwidth_tuning.md`)
+  - [x] Pre-board DRAM protocol bridges (`7.3c`): pipelined `WishboneBurstToAvalonMM` (`de10nano` `f2sdram` multi-beat `burstcount` + `readdatavalid` FIFO) and `WishboneBurstToLiteDRAM` (`ecpix5` multi-command `LiteDRAMNativePort` lookahead) sustain `≥ 70%` bus utilization under 20-cycle DRAM latency + random wait-states in Verilator (`setun/soc/bridges.py`)
   - [ ] Silicon (`board`): ≥ 70% of theoretical DDR bandwidth sustained and measured on physical FPGA
 
 ### 7.4 Terminal Text Generation (`setun run`) [M] · *Track A*

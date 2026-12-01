@@ -1291,6 +1291,12 @@ def _open_board_driver(
     uri = board_uri or os.environ.get("SETUN_BOARD_URI") or DEFAULT_BOARD_URI
     csr_path = Path(csr_json or os.environ.get("SETUN_CSR_JSON") or DEFAULT_CSR_JSON)
     layout = CSRLayout(csr_path)
+    if uri.startswith("devmem://"):
+        from setun.runtime.devmem import open_devmem_driver
+
+        with open_devmem_driver(uri=uri, layout=layout, check_link=check_link) as drv:
+            yield drv
+        return
     client = _create_board_client(uri)
     client.open()
     try:

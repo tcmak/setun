@@ -1,0 +1,451 @@
+"""Protocol-level DRAM burst bridges and SoC attachment helpers (Task 7.3c / ADR-016).
+
+Isolates FPGA memory-controller handshakes into reusable protocol adapters so Setun
+never accumulates O(N) board-specific hacks:
+  1. WishboneBurstToAvalonMM  — Altera/Intel hard SDRAM & EMIF ports (e.g. Cyclone V f2sdram)
+  2. WishboneBurstToLiteDRAM  — Lattice/soft LiteDRAM native ports (e.g. ECPIX-5 DDR3)
+  3. attach_ternary_accel()   — Vendor-agnostic SoC mounting helper for any LiteX board
+"""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING
+
+from litex.soc.interconnect import wishbone
+from migen import Array, Case, ClockSignal, Constant, If, Instance, Module, Mux, Replicate, Signal
+from migen.genlib.fifo import SyncFIFOBuffered
+
+from setun.soc.ternary_accel import TernaryAccel
+
+if TYPE_CHECKING:
+    from litex.soc.integration.soc_core import SoCCore
+
+_CTI_BURST_INC = 0b010
+
+
+class WishboneBurstToAvalonMM(Module):
+    """Pipelined Wishbone B4 (CTI=0b010) slave to Avalon-MM burst master bridge.
+
+    Converts incrementing Wishbone read bursts into pipelined multi-beat Avalon-MM
+    read bursts (`burstcount = burst_words`) buffered in a synchronous FIFO so
+    15-25 cycle SDRAM controller latencies are hidden behind continuous 1-word/cycle
+    streaming, with sequential burst continuation across back-to-back DMA bursts.
+    """
+
+    def __init__(
+        self,
+        *,
+        address_bits: int = 28,
+        burst_words: int = 16,
+        max_inflight_words: int = 48,
+        fifo_depth: int = 128,
+        instantiate_hps_macro: bool = True,
+        clk_domain: str = "sys",
+    ) -> None:
+        if not (1 <= burst_words <= 128):
+            raise ValueError("burst_words must be in [1, 128] for 8-bit Avalon burstcount.")
+        if max_inflight_words + burst_words > fifo_depth:
+            raise ValueError("fifo_depth must be >= max_inflight_words + burst_words.")
+
+        self.bus = wb = wishbone.Interface(
+            data_width=32, address_width=32, addressing="word", bursting=True
+        )
+        self.av_addr = av_addr = Signal(address_bits)
+        self.av_burstcount = av_burstcount = Signal(8)
+        self.av_byteenable = av_byteenable = Signal(4)
+        self.av_read = av_read = Signal()
+        self.av_write = av_write = Signal()
+        self.av_wdata = av_wdata = Signal(32)
+        self.av_rdata = av_rdata = Signal(32)
+        self.av_rvalid = av_rvalid = Signal()
+        self.av_waitreq = av_waitreq = Signal()
+
+        self.submodules.rdata_fifo = rdata_fifo = SyncFIFOBuffered(width=32, depth=fifo_depth)
+
+        # Classic single-word states: 0=IDLE, 1=CMD, 2=RWAIT, 3=ACK
+        s_state = Signal(2)
+        s_aborted = Signal()
+        lat_we = Signal()
+        lat_addr = Signal(address_bits)
+        lat_wdata = Signal(32)
+        lat_sel = Signal(4)
+        single_rdata_r = Signal(32)
+
+        prefetch_active = Signal()
+        warm = Signal()
+        flushing = Signal()
+        issue_addr = Signal(address_bits)
+        head_addr = Signal(address_bits)
+        inflight_beats = Signal(max=fifo_depth + burst_words + 2)
+
+        max_words = 1 << address_bits
+        rem_to_top = Signal(address_bits + 1)
+        cmd_burst = Signal(8)
+        room_ok = Signal()
+        want_more = Signal()
+        pf_beat_fire = Signal()
+        burst_cmd_acc = Signal()
+        burst_rv_dec = Signal()
+        inflight_next = Signal(len(inflight_beats))
+
+        self.comb += [
+            rem_to_top.eq(max_words - issue_addr),
+            cmd_burst.eq(Mux(rem_to_top < burst_words, rem_to_top[:8], burst_words)),
+            room_ok.eq(
+                (burst_words > 1) & ((rdata_fifo.level + inflight_beats) <= max_inflight_words)
+            ),
+            want_more.eq(
+                prefetch_active
+                & wb.cyc
+                & wb.stb
+                & (~wb.we)
+                & (wb.cti == _CTI_BURST_INC)
+                & room_ok
+                & (cmd_burst != 0)
+            ),
+            pf_beat_fire.eq(prefetch_active & wb.cyc & wb.stb & rdata_fifo.readable),
+            wb.ack.eq(Mux(prefetch_active, pf_beat_fire, (s_state == 3) & wb.cyc & (~s_aborted))),
+            wb.dat_r.eq(Mux(prefetch_active, rdata_fifo.dout, single_rdata_r)),
+            rdata_fifo.din.eq(av_rdata),
+            rdata_fifo.we.eq((prefetch_active | warm) & av_rvalid),
+            rdata_fifo.re.eq(Mux(flushing, rdata_fifo.readable, pf_beat_fire)),
+            av_addr.eq(Mux(prefetch_active, issue_addr, lat_addr)),
+            av_burstcount.eq(Mux(prefetch_active, cmd_burst, Constant(1, 8))),
+            av_byteenable.eq(Mux(prefetch_active | (~lat_we), Constant(0xF, 4), lat_sel)),
+            av_wdata.eq(lat_wdata),
+            av_write.eq((~prefetch_active) & (s_state == 1) & lat_we),
+            av_read.eq(Mux(prefetch_active, want_more, (s_state == 1) & (~lat_we))),
+            burst_cmd_acc.eq(prefetch_active & want_more & (~av_waitreq)),
+            burst_rv_dec.eq((prefetch_active | warm | flushing) & av_rvalid),
+            inflight_next.eq(
+                inflight_beats + Mux(burst_cmd_acc, cmd_burst, 0) - Mux(burst_rv_dec, 1, 0)
+            ),
+        ]
+
+        self.sync += [
+            inflight_beats.eq(inflight_next),
+            If(burst_cmd_acc, issue_addr.eq(issue_addr + cmd_burst)),
+            If(pf_beat_fire, head_addr.eq(head_addr + 1)),
+            If(
+                prefetch_active,
+                If(
+                    pf_beat_fire & (wb.cti != _CTI_BURST_INC),
+                    prefetch_active.eq(0),
+                    warm.eq(1),
+                ).Elif(
+                    ~wb.cyc,
+                    prefetch_active.eq(0),
+                    flushing.eq(1),
+                ),
+            )
+            .Elif(
+                warm,
+                If(
+                    (inflight_next == 0) & (~rdata_fifo.readable),
+                    warm.eq(0),
+                ).Elif(
+                    wb.cyc & wb.stb,
+                    If(
+                        (~wb.we)
+                        & (wb.cti == _CTI_BURST_INC)
+                        & (wb.adr[:address_bits] == head_addr),
+                        warm.eq(0),
+                        prefetch_active.eq(1),
+                    ).Else(
+                        warm.eq(0),
+                        flushing.eq(1),
+                    ),
+                ),
+            )
+            .Elif(
+                flushing,
+                If((inflight_next == 0) & (~rdata_fifo.readable), flushing.eq(0)),
+            )
+            .Elif(
+                s_state == 0,
+                s_aborted.eq(0),
+                If(
+                    wb.cyc & wb.stb,
+                    If(
+                        (burst_words > 1) & (~wb.we) & (wb.cti == _CTI_BURST_INC),
+                        prefetch_active.eq(1),
+                        issue_addr.eq(wb.adr[:address_bits]),
+                        head_addr.eq(wb.adr[:address_bits]),
+                    ).Else(
+                        lat_we.eq(wb.we),
+                        lat_addr.eq(wb.adr[:address_bits]),
+                        lat_wdata.eq(wb.dat_w),
+                        lat_sel.eq(wb.sel),
+                        s_state.eq(1),
+                    ),
+                ),
+            )
+            .Elif(
+                s_state == 1,
+                If(~wb.cyc, s_aborted.eq(1)),
+                If(
+                    ~av_waitreq,
+                    If(
+                        lat_we,
+                        s_state.eq(Mux((~wb.cyc) | s_aborted, 0, 3)),
+                    ).Else(
+                        If(
+                            av_rvalid,
+                            single_rdata_r.eq(av_rdata),
+                            s_state.eq(Mux((~wb.cyc) | s_aborted, 0, 3)),
+                        ).Else(
+                            s_state.eq(2),
+                        )
+                    ),
+                ),
+            )
+            .Elif(
+                s_state == 2,
+                If(~wb.cyc, s_aborted.eq(1)),
+                If(
+                    av_rvalid,
+                    single_rdata_r.eq(av_rdata),
+                    s_state.eq(Mux((~wb.cyc) | s_aborted, 0, 3)),
+                ),
+            )
+            .Else(
+                s_state.eq(0),
+                s_aborted.eq(0),
+            ),
+        ]
+
+        if instantiate_hps_macro:
+            self.specials += Instance(
+                "cyclonev_hps_interface_fpga2sdram",
+                i_clk=ClockSignal(clk_domain),
+                i_address=av_addr,
+                i_burstcount=av_burstcount,
+                i_byteenable=av_byteenable,
+                i_read=av_read,
+                i_write=av_write,
+                i_writedata=av_wdata,
+                o_readdata=av_rdata,
+                o_readdatavalid=av_rvalid,
+                o_waitrequest=av_waitreq,
+            )
+
+
+class WishboneBurstToLiteDRAM(Module):
+    """Pipelined Wishbone B4 (CTI=0b010) slave to LiteDRAMNativePort burst bridge.
+
+    Queues up to `max_inflight_cmds` native DRAM read commands ahead of CAS latency,
+    unpacks wide `port.rdata.data` (`32`/`64`/`128`/`256`-bit) into 1-word/cycle
+    Wishbone beats, and preserves sequential prefetch state across adjacent bursts.
+    """
+
+    def __init__(
+        self,
+        port,
+        *,
+        base_address: int = 0x40000000,
+        max_inflight_cmds: int = 12,
+        fifo_depth: int = 32,
+    ) -> None:
+        dw = int(port.data_width)
+        if dw < 32 or (dw & (dw - 1)) != 0:
+            raise ValueError(f"port.data_width must be a power-of-two >= 32, got {dw}.")
+        if max_inflight_cmds + 2 > fifo_depth:
+            raise ValueError("fifo_depth must be >= max_inflight_cmds + 2.")
+
+        ratio = dw // 32
+        sub_bits = int(math.log2(ratio))
+        naddr_bits = len(port.cmd.addr)
+        waddr_bits = naddr_bits + sub_bits
+        base_word = (int(base_address) >> 2) & 0x3FFFFFFF
+
+        self.bus = wb = wishbone.Interface(
+            data_width=32, address_width=32, addressing="word", bursting=True
+        )
+        self.submodules.raw_fifo = raw_fifo = SyncFIFOBuffered(width=dw, depth=fifo_depth)
+
+        word_off = Signal(30)
+        req_waddr = Signal(waddr_bits)
+        req_naddr = Signal(naddr_bits)
+        req_sub = Signal(max(sub_bits, 1))
+        self.comb += [
+            word_off.eq(wb.adr - base_word),
+            req_waddr.eq(word_off[:waddr_bits]),
+        ]
+        if sub_bits > 0:
+            self.comb += [
+                req_naddr.eq(word_off[sub_bits : sub_bits + naddr_bits]),
+                req_sub.eq(word_off[:sub_bits]),
+            ]
+        else:
+            self.comb += [
+                req_naddr.eq(word_off[:naddr_bits]),
+                req_sub.eq(0),
+            ]
+
+        # Classic states: 0=IDLE, 1=CMD, 2=WDATA, 3=RWAIT, 4=ACK
+        c_state = Signal(3)
+        c_aborted = Signal()
+        lat_we = Signal()
+        lat_naddr = Signal(naddr_bits)
+        lat_sub = Signal(max(sub_bits, 1))
+        lat_wdata = Signal(32)
+        lat_sel = Signal(4)
+        single_rdata_r = Signal(32)
+
+        prefetch_active = Signal()
+        warm = Signal()
+        flushing = Signal()
+        issue_naddr = Signal(naddr_bits)
+        head_waddr = Signal(waddr_bits)
+        sub_ptr = Signal(max(sub_bits, 1))
+        inflight_cmds = Signal(max=fifo_depth + 4)
+
+        fifo_lanes = Array(raw_fifo.dout[32 * i : 32 * (i + 1)] for i in range(ratio))
+        port_lanes = Array(port.rdata.data[32 * i : 32 * (i + 1)] for i in range(ratio))
+
+        room_ok = Signal()
+        want_cmd = Signal()
+        pf_beat_fire = Signal()
+        last_subword = Signal()
+        pf_cmd_acc = Signal()
+        pf_rv_dec = Signal()
+        inflight_next = Signal(len(inflight_cmds))
+
+        self.comb += [
+            room_ok.eq((raw_fifo.level + inflight_cmds) < max_inflight_cmds),
+            want_cmd.eq(
+                prefetch_active & wb.cyc & wb.stb & (~wb.we) & (wb.cti == _CTI_BURST_INC) & room_ok
+            ),
+            pf_beat_fire.eq(prefetch_active & wb.cyc & wb.stb & raw_fifo.readable),
+            last_subword.eq(1 if ratio == 1 else (sub_ptr == (ratio - 1))),
+            wb.ack.eq(Mux(prefetch_active, pf_beat_fire, (c_state == 4) & wb.cyc & (~c_aborted))),
+            wb.dat_r.eq(Mux(prefetch_active, fifo_lanes[sub_ptr], single_rdata_r)),
+            raw_fifo.din.eq(port.rdata.data),
+            raw_fifo.we.eq((prefetch_active | warm) & port.rdata.valid),
+            raw_fifo.re.eq(Mux(flushing, raw_fifo.readable, pf_beat_fire & last_subword)),
+            port.cmd.valid.eq(Mux(prefetch_active, want_cmd, c_state == 1)),
+            port.cmd.we.eq(Mux(prefetch_active, 0, lat_we)),
+            port.cmd.addr.eq(Mux(prefetch_active, issue_naddr, lat_naddr)),
+            port.wdata.valid.eq(c_state == 2),
+            port.wdata.data.eq(Replicate(lat_wdata, ratio)),
+            Case(lat_sub, {i: port.wdata.we.eq(lat_sel << (4 * i)) for i in range(ratio)}),
+            port.rdata.ready.eq(prefetch_active | warm | flushing | (c_state == 3)),
+            pf_cmd_acc.eq(prefetch_active & want_cmd & port.cmd.ready),
+            pf_rv_dec.eq((prefetch_active | warm | flushing) & port.rdata.valid),
+            inflight_next.eq(inflight_cmds + Mux(pf_cmd_acc, 1, 0) - Mux(pf_rv_dec, 1, 0)),
+        ]
+        if hasattr(port.cmd, "last"):
+            self.comb += port.cmd.last.eq(~prefetch_active)
+
+        self.sync += [
+            inflight_cmds.eq(inflight_next),
+            If(pf_cmd_acc, issue_naddr.eq(issue_naddr + 1)),
+            If(
+                pf_beat_fire,
+                head_waddr.eq(head_waddr + 1),
+                If(last_subword, sub_ptr.eq(0)).Else(sub_ptr.eq(sub_ptr + 1)),
+            ),
+            If(
+                prefetch_active,
+                If(
+                    pf_beat_fire & (wb.cti != _CTI_BURST_INC),
+                    prefetch_active.eq(0),
+                    warm.eq(1),
+                ).Elif(
+                    ~wb.cyc,
+                    prefetch_active.eq(0),
+                    flushing.eq(1),
+                ),
+            )
+            .Elif(
+                warm,
+                If(
+                    (inflight_next == 0) & (~raw_fifo.readable),
+                    warm.eq(0),
+                ).Elif(
+                    wb.cyc & wb.stb,
+                    If(
+                        (~wb.we) & (wb.cti == _CTI_BURST_INC) & (req_waddr == head_waddr),
+                        warm.eq(0),
+                        prefetch_active.eq(1),
+                    ).Else(
+                        warm.eq(0),
+                        flushing.eq(1),
+                    ),
+                ),
+            )
+            .Elif(
+                flushing,
+                If((inflight_next == 0) & (~raw_fifo.readable), flushing.eq(0)),
+            )
+            .Elif(
+                c_state == 0,
+                c_aborted.eq(0),
+                If(
+                    wb.cyc & wb.stb,
+                    If(
+                        (~wb.we) & (wb.cti == _CTI_BURST_INC),
+                        prefetch_active.eq(1),
+                        issue_naddr.eq(req_naddr),
+                        head_waddr.eq(req_waddr),
+                        sub_ptr.eq(req_sub),
+                    ).Else(
+                        lat_we.eq(wb.we),
+                        lat_naddr.eq(req_naddr),
+                        lat_sub.eq(req_sub),
+                        lat_wdata.eq(wb.dat_w),
+                        lat_sel.eq(wb.sel),
+                        c_state.eq(1),
+                    ),
+                ),
+            )
+            .Elif(
+                c_state == 1,
+                If(~wb.cyc, c_aborted.eq(1)),
+                If(port.cmd.ready, c_state.eq(Mux(lat_we, 2, 3))),
+            )
+            .Elif(
+                c_state == 2,
+                If(~wb.cyc, c_aborted.eq(1)),
+                If(port.wdata.ready, c_state.eq(Mux((~wb.cyc) | c_aborted, 0, 4))),
+            )
+            .Elif(
+                c_state == 3,
+                If(~wb.cyc, c_aborted.eq(1)),
+                If(
+                    port.rdata.valid,
+                    single_rdata_r.eq(port_lanes[lat_sub]),
+                    c_state.eq(Mux((~wb.cyc) | c_aborted, 0, 4)),
+                ),
+            )
+            .Else(
+                c_state.eq(0),
+                c_aborted.eq(0),
+            ),
+        ]
+
+
+def attach_ternary_accel(
+    soc: SoCCore,
+    *,
+    rows: int = 4,
+    lanes: int = 64,
+    group_size: int = 128,
+    beat_bits: int = 256,
+    max_k: int = 2048,
+    max_rows: int = 2048,
+    master_name: str = "ternary_accel_dma",
+) -> TernaryAccel:
+    """Mount vendor-agnostic TernaryAccel onto any LiteX SoCCore (Tier-1 or BYO board)."""
+    accel = TernaryAccel(
+        rows=rows,
+        lanes=lanes,
+        group_size=group_size,
+        beat_bits=beat_bits,
+        max_k=max_k,
+        max_rows=max_rows,
+    )
+    soc.ternary_accel = accel
+    soc.bus.add_master(name=master_name, master=accel.dma_wb)
+    return accel
