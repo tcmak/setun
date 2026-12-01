@@ -1,7 +1,7 @@
 {
   "synth_flow": "yosys synth_ecp5 -nodsp + nextpnr-ecp5 (--85k -6) & synth_intel_alm -family cyclonev -nodsp",
   "nodsp": true,
-  "governing_ecp5_fmax_mhz": 53.07,
+  "governing_ecp5_fmax_mhz": 52.19,
   "governing_ecp5_stage": "TernaryAccel full top",
   "measured_row_ecp5_fmax_mhz": 62.08,
   "configs": [
@@ -287,14 +287,14 @@
     "max_k": 2048,
     "max_rows": 2048,
     "nodsp": true,
-    "ecp5_lut4": 21506,
-    "ecp5_ffs": 7053,
-    "ecp5_dp16kd": 34,
+    "ecp5_lut4": 21789,
+    "ecp5_ffs": 7335,
+    "ecp5_dp16kd": 43,
     "ecp5_dsps": 0,
-    "ecp5_fmax_mhz": 53.07,
-    "cyclonev_aluts": 18481,
-    "cyclonev_ffs": 5599,
-    "cyclonev_m10k": 47,
+    "ecp5_fmax_mhz": 52.19,
+    "cyclonev_aluts": 18532,
+    "cyclonev_ffs": 5613,
+    "cyclonev_m10k": 49,
     "cyclonev_dsps": 0
   }
 }
