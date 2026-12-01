@@ -12,4 +12,4 @@
 - **Next Active Tasks (`PLAN.md`):**
   1. **`7.4`:** Verify 5 fixed prompts x 64 greedy tokens (`320/320`) bit-exact via `setun run --tokenizer` against `tests/vectors/ref_tokens.json`.
   2. **`8.1` & `8.3`:** Multi-turn `M1` runtime sessions (`KV` reset/continue, streaming) and `setun bench` harness.
-  3. **Silicon Sign-Off (`6.5`, `6.6`, `7.2`–`7.6` board):** Execute on physical FPGA once hardware arrives.
+  3. **Silicon Sign-Off (`6.5`, `6.6`, `7.2b`, `7.3b`, `7.4b`, `7.5`, `7.6`):** Queued for physical bring-up once DE10-Nano arrives.

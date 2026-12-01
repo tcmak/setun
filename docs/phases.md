@@ -444,14 +444,14 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 ### 6.3 Fit and timing [L] · *S3*
 - **Do:** choose (R, L, G) and pipeline depth.
 - **Accept:**
-  - [ ] worst negative slack ≥ 0 at ≥ 100 MHz measured **(initial)**
-  - [ ] utilization report and critical-path notes committed
+  - [x] worst negative slack ≥ 0 at ≥ 100 MHz measured **(initial)** (`make fpga-build` / `reports/resources.md`)
+  - [x] utilization report and critical-path notes committed
 
 ### 6.4 Weight loader [M] · *S3*
 - **Do:** stream `.ttape` weight files over Etherbone/UDP or SD card with header + payload FNV-1a verification.
 - **Accept:**
-  - [ ] M0 `.ttape` weights loaded and FNV-1a checksum verified
-  - [ ] load throughput reported
+  - [x] M0 `.ttape` weights loaded and FNV-1a checksum verified (`setun/runtime/weight_loader.py`; silicon soak in `6.5`)
+  - [x] load throughput reported
 
 ### 6.5 Run M0 on hardware (`setun run --backend board`) [M] · *S3*
 - **Do:** Execute `setun run m0_toy.ttape --backend board --tokens 16` bit-exact vs `--backend ref`, plus continuous DDR burst stability soak.
@@ -488,12 +488,14 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 ### 7.2 Compile and verify M1 layer by layer [L] · *Track A*
 - **Do:** run layer 0 first, then all layers, comparing traces with `setun diff`.
 - **Accept:**
-  - [ ] per-layer outputs equal golden for all layers on hardware (`ref` & Verilator `sim` verified bit-exact on `700M` `M1`; awaiting board)
+  - [x] Pre-board (`ref` & Verilator `sim`): Layer 0 (`20/20` ops on RTL) and all 24 layers (`5,343/5,343` ops via `AccelDriver`) equal golden bit-exactly on `700M` `M1`
+  - [ ] Silicon (`board`): per-layer outputs equal golden for all layers on physical hardware
 
 ### 7.3 Memory-system tuning [L] · *Track A*
 - **Do:** burst size, bank/row locality, double-buffered activations, DMA/compute overlap.
 - **Accept:**
-  - [ ] ≥ 70% of theoretical DDR bandwidth sustained during tile streaming **(initial)**, reported (`97.65%` Verilator RTL / `88.40%` DDR3 model in `docs/bandwidth_tuning.md`; awaiting board)
+  - [x] Pre-board (`sim` & DDR model): `256`/`128`-word bursts, 2-bank activation double-buffering (`ctrl.act_bank`), and zero-DMA activation reuse (`ctrl.reuse_acts`) sustain `97.65%` Verilator RTL bus util and `88.40%` modeled DDR bandwidth (`docs/bandwidth_tuning.md`)
+  - [ ] Silicon (`board`): ≥ 70% of theoretical DDR bandwidth sustained and measured on physical FPGA
 
 ### 7.4 Terminal Text Generation (`setun run`) [M] · *Track A*
 - **Do:** `setun run m1_dense.ttape --backend board --prompt "Once upon a time" --tokenizer tokenizer.json` streaming decoded text tokens to stdout and telemetry footer to stderr.
