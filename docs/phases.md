@@ -525,7 +525,7 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 - **Do:** sessions (`M1Session`), KV `reset(keep_prefix)` / `continue_turn()`, incremental token & UTF-8 text streaming, deterministic `argmax_sample`, and precompiled DDR launch schedule (`--schedule` / `--turn`) in `setun/runtime/` and `setun run`.
 - **Accept:**
   - [x] `8.1a`: multi-turn `M1Session` (including KV continuation & prefix reset) reproduces single-pass golden model output bit-exact for identical token history (`ref` & `sim`)
-  - [ ] `8.1b`: precompiled `M1LaunchSchedule` (`setun run --schedule`) & multi-turn `--turn` CLI produce bit-exact tokens vs dynamic runner
+  - [x] `8.1b`: precompiled `M1LaunchSchedule` (`setun run --schedule`) & multi-turn `--turn` CLI produce bit-exact tokens vs dynamic runner
 
 ### 8.2 [REMOVED — Out of Scope per Boundary Invariant]
 - **Note:** HTTP/OpenAI model servers (`/v1/chat/completions`) are intentionally excluded from `setun` per Draft 0.4 invariants. `setun` provides strictly the hardware driver library (8.1) and terminal CLIs (`setun run | bench`).

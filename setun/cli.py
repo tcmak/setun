@@ -12,7 +12,8 @@ from setun.ref.m0 import load_m0_model
 from setun.ref.m1 import load_m1_model
 from setun.runtime.driver import add_backend_argument
 from setun.runtime.m0_runner import open_m0_backend, run_m0_greedy
-from setun.runtime.m1_runner import run_m1_greedy
+from setun.runtime.schedule import load_m1_schedule, save_m1_schedule
+from setun.runtime.session import open_m1_session
 from setun.runtime.tokenizer import HFTokenizerLite
 from setun.runtime.trace import (
     TraceRecorder,
@@ -120,6 +121,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Force DDR readback FNV-1a verification (enabled automatically on --backend board)",
     )
+    run_p.add_argument(
+        "--schedule",
+        type=Path,
+        default=None,
+        help="Precompiled M1 .sched.json descriptor schedule for fast-path execution (8.1b)",
+    )
+    run_p.add_argument(
+        "--export-schedule",
+        type=Path,
+        default=None,
+        help="Export compiled M1 .sched.json launch schedule for the staged arena (8.1b)",
+    )
+    run_p.add_argument(
+        "--turn",
+        action="append",
+        default=None,
+        help="Additional user prompt turn(s) executed sequentially in one KV session (8.1b)",
+    )
 
     lw_p = subparsers.add_parser(
         "load-weights",
@@ -195,6 +214,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     if is_m1:
         m1_model = load_m1_model(args.model)
+        sched_obj = load_m1_schedule(args.schedule) if args.schedule is not None else None
         recorder = (
             TraceRecorder(
                 metadata={
@@ -207,28 +227,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             if args.trace is not None
             else None
         )
-        emitted_ids: list[int] = []
-        prev_text = ""
 
-        def _emit_m1(tok_id: int) -> None:
-            nonlocal prev_text
-            emitted_ids.append(tok_id)
-            if tok is not None:
-                cur_text = tok.decode(emitted_ids)
-                safe_text = cur_text.rstrip("\ufffd")
-                if len(safe_text) > len(prev_text):
-                    sys.stdout.write(safe_text[len(prev_text) :])
-                    prev_text = safe_text
-            else:
-                prefix = " " if len(emitted_ids) > 1 else ""
-                sys.stdout.write(f"{prefix}{tok_id}")
-            sys.stdout.flush()
-
-        _, _, _, summary = run_m1_greedy(
+        with open_m1_session(
             m1_model,
             backend=args.backend,
-            prompt_tokens=prompt_ids,
-            max_new_tokens=args.tokens,
             max_layers=args.max_layers,
             clk_freq_hz=clk_hz,
             rand_reset_seed=args.rand_reset_seed,
@@ -237,14 +239,61 @@ def _cmd_run(args: argparse.Namespace) -> int:
             csr_json=args.csr_json,
             verify_weights=args.verify_weights,
             ddr_manifest=args.ddr_manifest,
-            on_token=_emit_m1,
-            trace_hook=recorder,
-        )
-        if tok is not None and emitted_ids:
-            final_text = tok.decode(emitted_ids)
-            if len(final_text) > len(prev_text):
-                sys.stdout.write(final_text[len(prev_text) :])
-        print(flush=True)
+            schedule=sched_obj,
+        ) as sess:
+            if args.export_schedule is not None:
+                compiled = sess.runner.compile_schedule()
+                save_m1_schedule(compiled, args.export_schedule)
+                if sess.runner.schedule is None:
+                    sess.runner.schedule = compiled
+
+            turns_raw: list[list[int]] = [prompt_ids]
+            for extra in args.turn or []:
+                if tok is not None:
+                    turns_raw.append(tok.encode(extra, add_bos=False))
+                else:
+                    parts = [p.strip() for p in extra.split(",") if p.strip()]
+                    turns_raw.append([int(p) for p in parts])
+
+            def _run_m1_turn(t_ids: list[int]) -> list[int]:
+                emitted_ids: list[int] = []
+                prev_text = ""
+
+                def _emit_m1(tok_id: int) -> None:
+                    nonlocal prev_text
+                    emitted_ids.append(tok_id)
+                    if tok is not None:
+                        cur_text = tok.decode(emitted_ids)
+                        safe_text = cur_text.rstrip("\ufffd")
+                        if len(safe_text) > len(prev_text):
+                            sys.stdout.write(safe_text[len(prev_text) :])
+                            prev_text = safe_text
+                    else:
+                        prefix = " " if len(emitted_ids) > 1 else ""
+                        sys.stdout.write(f"{prefix}{tok_id}")
+                    sys.stdout.flush()
+
+                sess.continue_turn(
+                    t_ids,
+                    max_new_tokens=args.tokens,
+                    on_token=_emit_m1,
+                    trace_hook=recorder,
+                )
+                if tok is not None and emitted_ids:
+                    final_text = tok.decode(emitted_ids)
+                    if len(final_text) > len(prev_text):
+                        sys.stdout.write(final_text[len(prev_text) :])
+                return emitted_ids
+
+            all_generated: list[int] = []
+            for t_idx, t_ids in enumerate(turns_raw):
+                if t_idx > 0:
+                    sys.stdout.write("\n")
+                all_generated.extend(_run_m1_turn(t_ids))
+
+            print(flush=True)
+            summary = sess.runner.summary(prompt_ids, all_generated)
+
         if args.trace is not None and recorder is not None:
             save_trace(args.trace, recorder.entries, metadata=recorder.metadata)
         clk_mhz = summary.backend_clk_hz / 1e6

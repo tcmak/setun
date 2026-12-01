@@ -12,6 +12,7 @@ import numpy as np
 from setun.ref.m1 import M1KVCache, M1Model, TraceHook, load_m1_model
 from setun.runtime.m0_runner import HybridDecodeSummary
 from setun.runtime.m1_runner import HybridM1Runner, open_m1_backend, slice_m1_model
+from setun.runtime.schedule import M1LaunchSchedule
 from setun.runtime.tokenizer import HFTokenizerLite
 from setun.runtime.weight_loader import report_from_ddr_manifest
 
@@ -249,6 +250,7 @@ def open_m1_session(
     csr_json: Path | None = None,
     verify_weights: bool | None = None,
     ddr_manifest: Path | None = None,
+    schedule: M1LaunchSchedule | Path | str | None = None,
 ) -> Iterator[M1Session]:
     """Open `backend`, stage `.ttape` weights once in DDR, and yield a stateful `M1Session`."""
     raw_model = (
@@ -279,5 +281,6 @@ def open_m1_session(
             clk_freq_hz=clk_freq_hz,
             verify_weights=do_verify,
             ddr_manifest=ddr_manifest,
+            schedule=schedule,
         )
         yield M1Session(runner)

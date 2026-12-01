@@ -127,6 +127,7 @@ def test_m1_session_multiturn_reset_and_streaming_ref(tmp_path: Path) -> None:
         assert "".join(utf8_chunks) == "Hello\u2014\ufffd"
 
 
+@pytest.mark.slow
 def test_m1_session_multiturn_verilator_sim_parity(tmp_path: Path) -> None:
     ttape_path = _build_test_m1_ttape(tmp_path)
     full_model = load_m1_model(ttape_path)

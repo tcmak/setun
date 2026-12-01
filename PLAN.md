@@ -95,9 +95,9 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
 - **Track B — Full Decoder on Chip with Command Sequencer (Gate 4):** `4.1`–`4.8`, `4.10`, `4.11`.
 - **Track C — Hardware Command-Schedule Emitter `setun pack-schedule | inspect` (Gate 5):** Lower `.ttape` layer graphs into static DMA/command-sequencer descriptor tables (`5.1`–`5.8`; strictly hardware descriptor packing, not a general host compiler).
 - **Track D — Minimal Board Driver & Hardware CLI (`setun run | bench`):** Thin UART/DMA/Etherbone/`devmem` driver in `setun/runtime/`, `--schedule` fast-path execution in `setun run`, and cycle/throughput/power measurement harness (`8.1`, `8.3`; zero HTTP/serving stack):
-  - [ ] `8.1` Stateful runtime sessions, KV continuation & launch schedules (`setun/runtime/`, `setun run`)
+  - [x] `8.1` Stateful runtime sessions, KV continuation & launch schedules (`setun/runtime/`, `setun run`)
     - [x] `8.1a` Stateful `M1Session` (`open_m1_session`), KV cache `reset(keep_prefix)` / `continue_turn()`, incremental token & UTF-8 text streaming (`stream_tokens`, `stream_text`), and deterministic `argmax_sample` — bit-exact vs single-pass golden model on identical multi-turn token history (`ref` & `sim`)
-    - [ ] `8.1b` Precompiled DDR launch schedule (`M1LaunchSchedule`, `setun run --schedule`) & multi-turn `--turn` CLI execution eliminating per-step descriptor recomputation
+    - [x] `8.1b` Precompiled DDR launch schedule (`M1LaunchSchedule`, `setun run --schedule`) & multi-turn `--turn` CLI execution eliminating per-step descriptor recomputation
   - [x] `8.2` *(Removed per Boundary Invariant)* — HTTP/OpenAI model servers excluded by design; `setun` ships strictly the hardware runtime library and `setun run | bench` CLIs
   - [ ] `8.3` Reproducible benchmark harness (`setun bench`)
     - [ ] `8.3a` Pre-board (`ref` & Verilator `sim`): Single-command `setun bench` reporting decode `tok/s`, prefill `tok/s`, TTFT, optional `J/tok` (`--power-watts`), token NLL `perplexity` vs reference runtime, and deterministic `config_hash` (`hwconfig + model + git_commit`) in JSON & Markdown

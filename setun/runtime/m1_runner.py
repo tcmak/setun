@@ -14,6 +14,12 @@ from setun.ref.m1 import M1KVCache, M1Model, TraceHook, forward_m1_token
 from setun.ref.ops import greedy_argmax
 from setun.runtime.driver import AccelDriver, open_backend
 from setun.runtime.m0_runner import PROJ_NAMES, HybridDecodeSummary
+from setun.runtime.schedule import (
+    M1LaunchSchedule,
+    compile_m1_schedule,
+    load_m1_schedule,
+    validate_schedule_against_report,
+)
 from setun.runtime.weight_loader import (
     StagedProjection,
     TTapeChecksumSummary,
@@ -103,6 +109,7 @@ class HybridM1Runner:
         verify_weights: bool = False,
         ddr_manifest: Path | str | None = None,
         container_crc: TTapeChecksumSummary | None = None,
+        schedule: M1LaunchSchedule | Path | str | None = None,
     ) -> None:
         self.model = slice_m1_model(model, max_layers=max_layers)
         self.driver = driver
@@ -132,6 +139,64 @@ class HybridM1Runner:
         self._staged: dict[str, StagedProjection] = self.weight_load_report.projections
         self.act_addr: int = self.weight_load_report.act_addr
         self.out_addr: int = self.weight_load_report.out_addr
+        if schedule is not None:
+            sched_obj = (
+                schedule if isinstance(schedule, M1LaunchSchedule) else load_m1_schedule(schedule)
+            )
+            validate_schedule_against_report(sched_obj, self.model, self.weight_load_report)
+            self.schedule: M1LaunchSchedule | None = sched_obj
+        else:
+            self.schedule = None
+
+    def compile_schedule(self) -> M1LaunchSchedule:
+        """Compile a static `M1LaunchSchedule` matching this runner's staged DDR arena."""
+        return compile_m1_schedule(
+            self.model, self.weight_load_report, hw_max_rows=self.hw_max_rows
+        )
+
+    def _gemv_hw_scheduled(
+        self,
+        layer_idx: int,
+        proj_name: str,
+        x_q: np.ndarray,
+    ) -> np.ndarray:
+        assert self.schedule is not None
+        psched = self.schedule.projections[(layer_idx, proj_name)]
+        x_pad = (
+            x_q if psched.k_pad == psched.k_cols else np.pad(x_q, (0, psched.k_pad - psched.k_cols))
+        )
+        act_bytes = x_pad.tobytes()
+        can_reuse = self._last_act_bytes == act_bytes
+        if not can_reuse:
+            self._cur_act_bank ^= 1
+            self.driver.dma_write(self.schedule.act_addr, act_bytes)
+            self._last_act_bytes = act_bytes
+
+        for idx, tile in enumerate(psched.tiles):
+            reuse = can_reuse or idx > 0
+            self.driver.launch(
+                num_rows=tile.num_rows,
+                k_cols=tile.k_cols,
+                group_size=tile.group_size,
+                shift=tile.shift,
+                weight_addr=tile.weight_addr,
+                scale_addr=tile.scale_addr,
+                act_addr=0 if reuse else self.schedule.act_addr,
+                out_addr=tile.out_addr,
+                act_bank=self._cur_act_bank,
+                reuse_acts=reuse,
+                act_scale=1.0,
+                req_enable=False,
+            )
+            self.driver.wait()
+            pm = self.driver.perf(clk_freq_hz=self.clk_freq_hz)
+            self.gemv_calls += 1
+            self.total_cycles += pm.cycles
+            self.total_bus_beats += pm.bus_beats
+            self.total_bytes_moved += pm.bytes_moved
+
+        raw_out = self.driver.dma_read(psched.out_addr, psched.out_bytes)
+        return np.frombuffer(raw_out, dtype="<i4").astype(np.int64)
 
     def _gemv_hw(
         self,
@@ -140,6 +205,8 @@ class HybridM1Runner:
         packed: PackedTernaryTensor,
         x_q: np.ndarray,
     ) -> np.ndarray:
+        if self.schedule is not None:
+            return self._gemv_hw_scheduled(layer_idx, proj_name, x_q)
         key = f"layers.{layer_idx}.{proj_name}"
         slot = self._staged[key]
 
@@ -290,6 +357,7 @@ def run_m1_greedy(
     csr_json: Path | str | None = None,
     verify_weights: bool | None = None,
     ddr_manifest: Path | str | None = None,
+    schedule: M1LaunchSchedule | Path | str | None = None,
     on_token: Callable[[int], None] | None = None,
     trace_hook: TraceHook | None = None,
 ) -> tuple[list[int], np.ndarray, np.ndarray, HybridDecodeSummary]:
@@ -319,6 +387,7 @@ def run_m1_greedy(
             clk_freq_hz=clk_freq_hz,
             verify_weights=do_verify,
             ddr_manifest=ddr_manifest,
+            schedule=schedule,
         )
         return runner.generate_greedy(
             prompt_tokens=prompt_tokens,

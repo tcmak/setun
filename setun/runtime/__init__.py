@@ -47,6 +47,12 @@ __all__ = [
     "SessionTurnResult",
     "argmax_sample",
     "open_m1_session",
+    "M1LaunchSchedule",
+    "ProjectionSchedule",
+    "TileLaunchDescriptor",
+    "compile_m1_schedule",
+    "load_m1_schedule",
+    "save_m1_schedule",
 ]
 
 from setun.runtime.m0_runner import (
@@ -54,6 +60,14 @@ from setun.runtime.m0_runner import (
     HybridM0Runner,
     open_m0_backend,
     run_m0_greedy,
+)
+from setun.runtime.schedule import (
+    M1LaunchSchedule,
+    ProjectionSchedule,
+    TileLaunchDescriptor,
+    compile_m1_schedule,
+    load_m1_schedule,
+    save_m1_schedule,
 )
 from setun.runtime.session import (
     M1Session,

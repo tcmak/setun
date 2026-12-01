@@ -8,12 +8,9 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-import numpy as np
-
 from setun.cli import main as cli_main
 from setun.ref.format import _fnv1a_32, _fnv1a_32_py, _fnv1a_64, _fnv1a_64_py
 from setun.ref.m1 import load_m1_model
-from setun.runtime.m1_runner import run_m1_greedy
 from setun.runtime.tokenizer import HFTokenizerLite
 from tests.unit.test_m1_runner import _build_test_m1_ttape
 
@@ -87,19 +84,10 @@ def test_utf8_multibyte_byte_fallback_and_cli_m1_streaming(tmp_path: Path) -> No
     assert "[setun perf] total_cycles=" in err_buf.getvalue()
 
     # Verify streaming holdback on multi-byte UTF-8 lead bytes + EOF flush
-    _, _, _, real_summ = run_m1_greedy(model, backend="ref", prompt_tokens=[1], max_new_tokens=1)
-
-    def _fake_run_m1(*_a, on_token=None, **_kw):
-        seq = [3, 6, 7, 8, 6]
-        for t in seq:
-            if on_token is not None:
-                on_token(t)
-        return seq, np.zeros(16, dtype=np.float32), np.zeros(16, dtype=np.float32), real_summ
-
     out_utf8 = io.StringIO()
     err_utf8 = io.StringIO()
     with (
-        patch("setun.cli.run_m1_greedy", side_effect=_fake_run_m1),
+        patch("setun.runtime.session.argmax_sample", side_effect=[3, 6, 7, 8, 6]),
         contextlib.redirect_stdout(out_utf8),
         contextlib.redirect_stderr(err_utf8),
     ):
