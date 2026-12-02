@@ -522,10 +522,11 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 ## Phase 8: Runtime CLI, benchmarks, release
 
 ### 8.1 Runtime library (`AccelDriver`) [M] · *Track D*
-- **Do:** sessions (`M1Session`), KV `reset(keep_prefix)` / `continue_turn()`, incremental token & UTF-8 text streaming, deterministic `argmax_sample`, and precompiled DDR launch schedule (`--schedule` / `--turn`) in `setun/runtime/` and `setun run`.
+- **Do:** sessions (`M1Session`), KV `reset(keep_prefix)` / `continue_turn()`, incremental token & UTF-8 text streaming, deterministic `argmax_sample`, precompiled DDR launch schedules (`--schedule` / `--turn`), and flat `mmap`-ready `.sched.bin` / `.weights.bin` edge ABI export (`8.1c`) in `setun/runtime/` and `setun` CLI.
 - **Accept:**
   - [x] `8.1a`: multi-turn `M1Session` (including KV continuation & prefix reset) reproduces single-pass golden model output bit-exact for identical token history (`ref` & `sim`)
   - [x] `8.1b`: precompiled `M1LaunchSchedule` (`setun run --schedule`) & multi-turn `--turn` CLI produce bit-exact tokens vs dynamic runner
+  - [ ] `8.1c`: flat binary `.sched.bin` + `.weights.bin` + `setun_abi.h` exporter verified `mmap`-parseable & FNV-1a-64 checksummed for external compiled edge runners (kept in a separate repo per boundary invariant)
 
 ### 8.2 [REMOVED — Out of Scope per Boundary Invariant]
 - **Note:** HTTP/OpenAI model servers (`/v1/chat/completions`) are intentionally excluded from `setun` per Draft 0.4 invariants. `setun` provides strictly the hardware driver library (8.1) and terminal CLIs (`setun run | bench`).
