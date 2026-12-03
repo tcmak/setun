@@ -29,7 +29,7 @@ import numpy as np
 
 from setun.ref.format import PackedTernaryTensor, unpack_ternary_tensor
 from setun.ref.m0 import ternary_matvec_integer
-from setun.ref.ops import requantize_int8, tile_gemv_fast
+from setun.ref.ops import requantize_int8, tile_gemm_fast, tile_gemv_fast
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CSR_JSON = REPO_ROOT / "reports" / "csr.json"
@@ -330,6 +330,9 @@ class RefBusBackend:
         cfg = self._csrs.get(self._reg_addr("cfg"), 0)
         shift = cfg & 0x3F
         num_rows = (cfg >> 8) & 0xFFFF
+        batch_m1 = (cfg >> 24) & 0xFF
+        batch_size = batch_m1 + 1
+        req_enable = bool((ctrl_val >> 3) & 0x1)
         dim_k = self._csrs.get(self._reg_addr("dim_k"), 0)
         k_cols = dim_k & 0xFFFF
         g_cfg = (dim_k >> 16) & 0xFFFF
@@ -339,10 +342,19 @@ class RefBusBackend:
         a_addr = self._csrs.get(self._reg_addr("act_addr"), 0)
         o_addr = self._csrs.get(self._reg_addr("out_addr"), 0)
 
+        max_tile_slices = max(8 * (self.max_k // self.lanes), 128)
+        n_grp_chk = (max(k_cols, 1) + self.group_size - 1) // self.group_size
+        slices_per_tok = (n_grp_chk * self.group_size) // self.lanes
+
         err = 0
-        if k_cols == 0 or k_cols > self.max_k:
+        if (
+            k_cols == 0
+            or k_cols > self.max_k
+            or batch_m1 > 15
+            or (batch_size * slices_per_tok > max_tile_slices)
+        ):
             err |= 0x1
-        if num_rows == 0 or num_rows > self.max_rows:
+        if num_rows == 0 or num_rows > self.max_rows or (self.rows == 1 and batch_m1 != 0):
             err |= 0x2
         if g_cfg != self.group_size:
             err |= 0x4
@@ -352,6 +364,7 @@ class RefBusBackend:
             or (a_addr & 0x3)
             or (o_addr & 0x3)
             or ((w_addr == 0) != (s_addr == 0))
+            or (req_enable and batch_m1 != 0)
         ):
             err |= 0x8
 
@@ -369,18 +382,18 @@ class RefBusBackend:
 
         act_bank = (ctrl_val >> 5) & 0x1
         reuse_acts = bool((ctrl_val >> 6) & 0x1)
-        if reuse_acts:
-            acts_i8 = np.frombuffer(self._tile_acts[:k_cols], dtype=np.int8).copy()
-        elif a_addr != 0:
-            act_raw = bytes(memoryview(self._ram)[self._ram_slice(a_addr, k_pad)])
-            self._act_banks[act_bank][:k_pad] = act_raw
-            self._tile_acts[:k_pad] = act_raw
-            acts_i8 = np.frombuffer(self._tile_acts[:k_cols], dtype=np.int8).copy()
-        else:
-            self._tile_acts[:k_pad] = self._act_banks[act_bank][:k_pad]
-            acts_i8 = np.frombuffer(self._tile_acts[:k_cols], dtype=np.int8).copy()
 
-        if num_rows * k_cols >= 16384 and k_cols % self.group_size == 0:
+        if batch_size > 1:
+            total_act_bytes = batch_size * k_pad
+            if not reuse_acts and a_addr != 0:
+                act_raw_b = bytes(memoryview(self._ram)[self._ram_slice(a_addr, total_act_bytes)])
+                self._act_banks[act_bank][:k_pad] = act_raw_b[:k_pad]
+                self._tile_acts[:total_act_bytes] = act_raw_b
+            acts_2d = (
+                np.frombuffer(self._tile_acts[:total_act_bytes], dtype=np.int8)
+                .reshape(batch_size, k_pad)[:, :k_cols]
+                .copy()
+            )
             ck = (w_addr, s_addr, num_rows, k_cols, shift)
             cached = self._unpack_cache.get(ck)
             if cached is None:
@@ -412,60 +425,125 @@ class RefBusBackend:
                     self._cache_max_end = hi
             else:
                 w_unp, s_unp, _, _ = cached
-            wide = tile_gemv_fast(
+            wide_2d = tile_gemm_fast(
                 w_unp,
-                acts_i8,
+                acts_2d,
                 s_unp,
                 group_size=self.group_size,
                 lanes=self.lanes,
                 rows=self.rows,
                 shift=shift,
             )
-        else:
-            packed_trits = np.frombuffer(
-                bytes(self._ram[self._ram_slice(w_addr, trit_bytes)]), dtype=np.uint8
-            ).copy()
-            scales_u16 = (
-                np.frombuffer(bytes(self._ram[self._ram_slice(s_addr, scale_bytes)]), dtype="<u2")
-                .copy()
-                .reshape(num_rows, n_groups)
-            )
-            proj = PackedTernaryTensor(
-                packed_trits=packed_trits,
-                scales=scales_u16,
-                n_rows=num_rows,
-                n_cols=k_cols,
-                group_size=self.group_size,
-                shift=shift,
-            )
-            wide = ternary_matvec_integer(proj, acts_i8, lanes=self.lanes)
-
-        req_enable = bool((ctrl_val >> 3) & 0x1)
-        req_sym = bool((ctrl_val >> 4) & 0x1)
-        sat_count = 0
-        if req_enable:
-            req_cfg = self._csrs.get(self._reg_addr("req_cfg"), 1)
-            req_scale = req_cfg & 0xFFFF
-            req_shift = (req_cfg >> 16) & 0x3F
-            req_pairs = [
-                requantize_int8(int(v), scale_u16=req_scale, shift=req_shift, symmetric=req_sym)
-                for v in wide
-            ]
-            out_i8 = np.array([p[0] for p in req_pairs], dtype=np.int8)
-            sat_count = sum(1 for p in req_pairs if p[1])
+            out_i32_2d = wide_2d.astype("<i4")
             if o_addr != 0:
-                self._ram[self._ram_slice(o_addr, num_rows)] = out_i8.tobytes()
-            out_beats = (num_rows + 3) // 4 if o_addr != 0 else 0
+                self._ram[self._ram_slice(o_addr, batch_size * num_rows * 4)] = out_i32_2d.tobytes()
+            out_beats = (batch_size * num_rows) if o_addr != 0 else 0
+            act_beats = (total_act_bytes // 4) if (a_addr != 0 and not reuse_acts) else 0
+            ws_beats = ((scale_bytes + 3) // 4) + (trit_bytes // 4)
+            total_beats = act_beats + ws_beats + out_beats
+            n_stripes = (num_rows + self.rows - 1) // self.rows
+            comp_cycles = n_stripes * batch_size * slices_per_tok
+            total_cycles = act_beats + max(ws_beats + out_beats, comp_cycles) + 16
+            sat_count = 0
         else:
-            out_i32 = wide.astype("<i4")
-            if o_addr != 0:
-                self._ram[self._ram_slice(o_addr, num_rows * 4)] = out_i32.tobytes()
-            out_beats = num_rows if o_addr != 0 else 0
+            if reuse_acts:
+                acts_i8 = np.frombuffer(self._tile_acts[:k_cols], dtype=np.int8).copy()
+            elif a_addr != 0:
+                act_raw = bytes(memoryview(self._ram)[self._ram_slice(a_addr, k_pad)])
+                self._act_banks[act_bank][:k_pad] = act_raw
+                self._tile_acts[:k_pad] = act_raw
+                acts_i8 = np.frombuffer(self._tile_acts[:k_cols], dtype=np.int8).copy()
+            else:
+                self._tile_acts[:k_pad] = self._act_banks[act_bank][:k_pad]
+                acts_i8 = np.frombuffer(self._tile_acts[:k_cols], dtype=np.int8).copy()
 
-        act_beats = (k_pad // 4) if (a_addr != 0 and not reuse_acts) else 0
-        read_beats = act_beats + ((scale_bytes + 3) // 4) + (trit_bytes // 4)
-        total_beats = read_beats + out_beats
-        total_cycles = total_beats + 16
+            if num_rows * k_cols >= 16384 and k_cols % self.group_size == 0:
+                ck = (w_addr, s_addr, num_rows, k_cols, shift)
+                cached = self._unpack_cache.get(ck)
+                if cached is None:
+                    packed_trits = np.frombuffer(
+                        memoryview(self._ram)[self._ram_slice(w_addr, trit_bytes)],
+                        dtype=np.uint8,
+                    ).copy()
+                    scales_u16 = (
+                        np.frombuffer(
+                            memoryview(self._ram)[self._ram_slice(s_addr, scale_bytes)],
+                            dtype="<u2",
+                        )
+                        .copy()
+                        .reshape(num_rows, n_groups)
+                    )
+                    proj = PackedTernaryTensor(
+                        packed_trits=packed_trits,
+                        scales=scales_u16,
+                        n_rows=num_rows,
+                        n_cols=k_cols,
+                        group_size=self.group_size,
+                        shift=shift,
+                    )
+                    w_unp, s_unp, _ = unpack_ternary_tensor(proj)
+                    lo = min(w_addr, s_addr)
+                    hi = max(w_addr + trit_bytes, s_addr + scale_bytes)
+                    self._unpack_cache[ck] = (w_unp, s_unp, lo, hi)
+                    if hi > self._cache_max_end:
+                        self._cache_max_end = hi
+                else:
+                    w_unp, s_unp, _, _ = cached
+                wide = tile_gemv_fast(
+                    w_unp,
+                    acts_i8,
+                    s_unp,
+                    group_size=self.group_size,
+                    lanes=self.lanes,
+                    rows=self.rows,
+                    shift=shift,
+                )
+            else:
+                packed_trits = np.frombuffer(
+                    bytes(self._ram[self._ram_slice(w_addr, trit_bytes)]), dtype=np.uint8
+                ).copy()
+                scales_u16 = (
+                    np.frombuffer(
+                        bytes(self._ram[self._ram_slice(s_addr, scale_bytes)]), dtype="<u2"
+                    )
+                    .copy()
+                    .reshape(num_rows, n_groups)
+                )
+                proj = PackedTernaryTensor(
+                    packed_trits=packed_trits,
+                    scales=scales_u16,
+                    n_rows=num_rows,
+                    n_cols=k_cols,
+                    group_size=self.group_size,
+                    shift=shift,
+                )
+                wide = ternary_matvec_integer(proj, acts_i8, lanes=self.lanes)
+
+            req_sym = bool((ctrl_val >> 4) & 0x1)
+            sat_count = 0
+            if req_enable:
+                req_cfg = self._csrs.get(self._reg_addr("req_cfg"), 1)
+                req_scale = req_cfg & 0xFFFF
+                req_shift = (req_cfg >> 16) & 0x3F
+                req_pairs = [
+                    requantize_int8(int(v), scale_u16=req_scale, shift=req_shift, symmetric=req_sym)
+                    for v in wide
+                ]
+                out_i8 = np.array([p[0] for p in req_pairs], dtype=np.int8)
+                sat_count = sum(1 for p in req_pairs if p[1])
+                if o_addr != 0:
+                    self._ram[self._ram_slice(o_addr, num_rows)] = out_i8.tobytes()
+                out_beats = (num_rows + 3) // 4 if o_addr != 0 else 0
+            else:
+                out_i32 = wide.astype("<i4")
+                if o_addr != 0:
+                    self._ram[self._ram_slice(o_addr, num_rows * 4)] = out_i32.tobytes()
+                out_beats = num_rows if o_addr != 0 else 0
+
+            act_beats = (k_pad // 4) if (a_addr != 0 and not reuse_acts) else 0
+            read_beats = act_beats + ((scale_bytes + 3) // 4) + (trit_bytes // 4)
+            total_beats = read_beats + out_beats
+            total_cycles = total_beats + 16
 
         self._csrs[self._reg_addr("perf_cycles")] = total_cycles
         self._csrs[self._reg_addr("perf_bus_beats")] = total_beats
@@ -620,7 +698,12 @@ class AsyncAccelDriver:
         req_shift: int = 0,
         act_bank: int = 0,
         reuse_acts: bool = False,
+        batch_size: int = 1,
     ) -> None:
+        if not (1 <= int(batch_size) <= 16):
+            raise ValueError(
+                f"[setun.runtime.driver:launch] batch_size must be in [1, 16], got {batch_size}."
+            )
         if int(act_bank) not in (0, 1):
             raise ValueError(
                 f"[setun.runtime.driver:launch] act_bank must be 0 or 1, got {act_bank}."
@@ -639,7 +722,9 @@ class AsyncAccelDriver:
                     "[setun.runtime.driver:launch] req_scale_u16 must be in [0, 65535], "
                     f"got {req_scale_u16}."
                 )
-        cfg_word = ((int(num_rows) & 0xFFFF) << 8) | int(shift)
+        cfg_word = (
+            (((int(batch_size) - 1) & 0xFF) << 24) | ((int(num_rows) & 0xFFFF) << 8) | int(shift)
+        )
         dim_word = ((int(group_size) & 0xFFFF) << 16) | (int(k_cols) & 0xFFFF)
         act_scale_bits = struct.unpack("<I", struct.pack("<f", float(act_scale)))[0]
 
@@ -658,8 +743,9 @@ class AsyncAccelDriver:
         k_pad = n_groups * max(group_size, 1)
         w_bytes = (num_rows * (k_pad // 4)) if weight_addr != 0 else 0
         s_bytes = (num_rows * n_groups * 2) if scale_addr != 0 else 0
-        a_bytes = k_pad if (act_addr != 0 and not reuse_acts) else 0
-        o_bytes = (num_rows if req_enable else num_rows * 4) if out_addr != 0 else 0
+        bsz = int(batch_size)
+        a_bytes = (bsz * k_pad) if (act_addr != 0 and not reuse_acts) else 0
+        o_bytes = (num_rows if req_enable else bsz * num_rows * 4) if out_addr != 0 else 0
         self._last_launch_bytes = w_bytes + s_bytes + a_bytes + o_bytes
 
         ctrl_word = (

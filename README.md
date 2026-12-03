@@ -4,6 +4,18 @@
 
 *Informal pitch: "CUDA for LiteX FPGAs". Named after the Setun (Сетунь), the 1958 balanced-ternary computer built at Moscow State University.*
 
+### Host Prerequisites by Backend
+
+* **`--backend ref` & `--backend board` (Install & Hardware Inference):**
+  * Python `>= 3.11` and `numpy` (`pip install -e .`).
+  * **No C/C++ compiler required** at install time or runtime (`setun/ref/format.py` optionally invokes `cc` once if present to compile a tiny FNV-1a helper in `/tmp`, falling back automatically to pure Python).
+* **`--backend sim` (Verilator + LiteX RTL Co-Simulation):**
+  * Requires `verilator`, `g++`, `cc` (`gcc`/`clang`), `make`, `libevent-dev`, `libjson-c-dev`, and `zlib1g-dev` (LiteX transpiles `SetunSimSoC` Verilog into C++ via Verilator and caches the compiled `Vsim` binary under `sim_build/.litex_sim_cache/`).
+  * Debian/Ubuntu: `sudo apt-get install -y build-essential verilator libevent-dev libjson-c-dev zlib1g-dev`
+* **FPGA Synthesis & Bitstream Flows (`scripts/resource_report.py`, `scripts/fpga_build.py`):**
+  * Lattice ECP5 (`ECPIX-5`): `yosys`, `nextpnr-ecp5`, `prjtrellis` (`ecppack`).
+  * Intel Cyclone V (`DE10-Nano`): `yosys` (`synth_intel_alm` resource sweeps) and Intel Quartus Prime Lite (`quartus_sh` full PnR/bitstream).
+
 ## What Problem Setun Solves
 
 Running batch-1 ternary LLMs on FPGAs today usually means choosing between closed datacenter toolchains, fragile floating-point soft-CPU stacks, or monolithic single-purpose demos. Setun is built around three engineering bets:

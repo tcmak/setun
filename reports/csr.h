@@ -122,6 +122,8 @@
 #define CSR_TERNARY_ACCEL_CFG_SHIFT_SIZE 6
 #define CSR_TERNARY_ACCEL_CFG_NUM_ROWS_OFFSET 8
 #define CSR_TERNARY_ACCEL_CFG_NUM_ROWS_SIZE 16
+#define CSR_TERNARY_ACCEL_CFG_BATCH_M1_OFFSET 24
+#define CSR_TERNARY_ACCEL_CFG_BATCH_M1_SIZE 8
 #define CSR_TERNARY_ACCEL_INFO_LANES_OFFSET 0
 #define CSR_TERNARY_ACCEL_INFO_LANES_SIZE 8
 #define CSR_TERNARY_ACCEL_INFO_GROUP_SIZE_OFFSET 8
@@ -655,6 +657,23 @@ static inline uint32_t ternary_accel_cfg_num_rows_replace(uint32_t oldword, uint
 static inline void ternary_accel_cfg_num_rows_write(uint32_t plain_value) {
 	uint32_t oldword = ternary_accel_cfg_read();
 	uint32_t newword = ternary_accel_cfg_num_rows_replace(oldword, plain_value);
+	ternary_accel_cfg_write(newword);
+}
+static inline uint32_t ternary_accel_cfg_batch_m1_extract(uint32_t oldword) {
+	uint32_t mask = 0xff;
+	return ((oldword >> 24) & mask);
+}
+static inline uint32_t ternary_accel_cfg_batch_m1_read(void) {
+	uint32_t word = ternary_accel_cfg_read();
+	return ternary_accel_cfg_batch_m1_extract(word);
+}
+static inline uint32_t ternary_accel_cfg_batch_m1_replace(uint32_t oldword, uint32_t plain_value) {
+	uint32_t mask = 0xff;
+	return (oldword & (~(mask << 24))) | ((mask & plain_value) << 24);
+}
+static inline void ternary_accel_cfg_batch_m1_write(uint32_t plain_value) {
+	uint32_t oldword = ternary_accel_cfg_read();
+	uint32_t newword = ternary_accel_cfg_batch_m1_replace(oldword, plain_value);
 	ternary_accel_cfg_write(newword);
 }
 static inline uint32_t ternary_accel_info_lanes_extract(uint32_t oldword) {
