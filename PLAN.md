@@ -103,4 +103,6 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
   - [ ] `8.3` Reproducible benchmark harness (`setun bench`)
     - [x] `8.3a` Pre-board (`ref` & Verilator `sim`): Single-command `setun bench` reporting decode `tok/s`, prefill `tok/s`, TTFT, optional `J/tok` (`--power-watts`), token NLL `perplexity` vs reference runtime, and deterministic `config_hash` (`hwconfig + model + git_commit`) in JSON & Markdown
     - [ ] `8.3b` Silicon (`board`): Re-verify single-command `setun bench --backend board` with measured rail/wall power (`--power-watts`) once DE10-Nano arrives (`docs/results.md`)
-- **Track E — Prefill & GEMM Batching:** `4.9`, `8.4`.
+- **Track E — Prefill & GEMM Batching (`4.9`, `8.4`):**
+  - [x] `4.9` Batched tile prefill baseline (`forward_m1_prefill`, `HybridM1Runner.prefill_tokens`, `HybridM0Runner.prefill_tokens`): 64-token prompt leaves KV cache & final hidden state `0`-ULP bit-identical to golden (`ref` & Verilator `sim`)
+  - [x] `8.4` Batched stripe-replay GEMM prefill (`cfg.batch_m1`, `B = 1..16`, `setun bench --prefill-batch-size 16`): `>= 4x` faster 512-token TTFT vs token-by-token

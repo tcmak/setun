@@ -181,3 +181,12 @@ Setun uses a pinned Python virtual environment (`.venv`)—including `migen==0.1
 
 4. **Formatting & Linting:** All commits must pass `make format && make lint` (`ruff` targeting Python 3.10+ compatibility, 100-column line limit) and `make ci` before merge.
 
+### Batched GEMM Prefill (`Track E`: `4.9` & `8.4`)
+
+`TernaryTile` and `TernaryAccel` support on-chip stripe-replay batched GEMM (`cfg.batch_m1`, `B = 1..16`), streaming each weight stripe from DDR once across up to `16` prompt tokens while preserving `0`-ULP bit-exactness against single-token `forward_m1_token`:
+
+```bash
+# Compare batched GEMM prefill (default B=16) vs token-by-token baseline (B=1):
+setun bench models/m0_toy.ttape --backend ref --prompt 1,2,3,4,5,6,7,8 --prefill-batch-size 16
+setun bench models/m0_toy.ttape --backend ref --prompt 1,2,3,4,5,6,7,8 --prefill-batch-size 1
+```

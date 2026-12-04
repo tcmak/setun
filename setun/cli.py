@@ -216,6 +216,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional HuggingFace tokenizer.json for text prompts",
     )
     bench_p.add_argument(
+        "--prefill-batch-size",
+        type=int,
+        default=16,
+        help="Prompt prefill GEMM batch size (1..16, default: 16; 1 for token-by-token)",
+    )
+    bench_p.add_argument(
         "--tokens",
         type=int,
         default=4,
@@ -537,6 +543,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         csr_json=args.csr_json,
         verify_weights=args.verify_weights,
         ddr_manifest=args.ddr_manifest,
+        prefill_batch_size=args.prefill_batch_size,
     )
     js_str = format_benchmark_json(res)
     md_str = format_benchmark_markdown(res)

@@ -10,7 +10,13 @@ from pathlib import Path
 import numpy as np
 
 from setun.ref.format import PackedTernaryTensor
-from setun.ref.m1 import M1KVCache, M1Model, TraceHook, forward_m1_token
+from setun.ref.m1 import (
+    M1KVCache,
+    M1Model,
+    TraceHook,
+    forward_m1_prefill,
+    forward_m1_token,
+)
 from setun.ref.ops import greedy_argmax
 from setun.runtime.driver import AccelDriver, open_backend
 from setun.runtime.m0_runner import PROJ_NAMES, HybridDecodeSummary
@@ -73,7 +79,8 @@ def open_m1_backend(
     beat_bits = max(64, 2 * cfg.lanes)
 
     arena = build_m0_ddr_arena(eff)
-    need_b = max(arena.total_footprint_bytes, extra_footprint_bytes)
+    batch_scratch = 16 * max_k + 16 * max_rows * 4 + 4096
+    need_b = max(arena.total_footprint_bytes, extra_footprint_bytes) + batch_scratch
     ram_needed = ((need_b + 0x10_0000 - 1) // 0x10_0000) * 0x10_0000
     main_ram_size = max(0x40_0000, ram_needed)
 
@@ -139,6 +146,22 @@ class HybridM1Runner:
         self._staged: dict[str, StagedProjection] = self.weight_load_report.projections
         self.act_addr: int = self.weight_load_report.act_addr
         self.out_addr: int = self.weight_load_report.out_addr
+
+        t_info = self.driver.read_csr("tile_info")
+        b_caps = self.driver.read_csr("buf_caps")
+        self._hw_rows: int = max(1, t_info & 0xFF)
+        self._hw_lanes: int = max(1, (t_info >> 8) & 0xFF)
+        hw_max_k = max(self._hw_lanes, b_caps & 0xFFFF)
+        self._tile_act_slices: int = max(8 * (hw_max_k // self._hw_lanes), 128)
+
+        projs_all = [getattr(ly, p) for ly in self.model.layers for p in PROJ_NAMES]
+        max_n_rows = max(p.n_rows for p in projs_all)
+        max_k_pad = max(
+            ((p.n_cols + p.group_size - 1) // p.group_size) * p.group_size for p in projs_all
+        )
+        self.batch_act_addr: int = (self.out_addr + max_n_rows * 4 + 63) & ~63
+        self.batch_out_addr: int = (self.batch_act_addr + 16 * max_k_pad + 63) & ~63
+        self._last_batch_act_key: tuple[int, bytes] | None = None
         if schedule is not None:
             sched_obj = (
                 schedule if isinstance(schedule, M1LaunchSchedule) else load_m1_schedule(schedule)
@@ -165,6 +188,9 @@ class HybridM1Runner:
         x_pad = (
             x_q if psched.k_pad == psched.k_cols else np.pad(x_q, (0, psched.k_pad - psched.k_cols))
         )
+        if self._last_batch_act_key is not None:
+            self._last_act_bytes = None
+            self._last_batch_act_key = None
         act_bytes = x_pad.tobytes()
         can_reuse = self._last_act_bytes == act_bytes
         if not can_reuse:
@@ -213,6 +239,9 @@ class HybridM1Runner:
         n_groups = (packed.n_cols + packed.group_size - 1) // packed.group_size
         k_pad = n_groups * packed.group_size
         x_pad = np.pad(x_q, (0, k_pad - packed.n_cols))
+        if self._last_batch_act_key is not None:
+            self._last_act_bytes = None
+            self._last_batch_act_key = None
         act_bytes = x_pad.tobytes()
         can_reuse = self._last_act_bytes == act_bytes
         if not can_reuse:
@@ -250,6 +279,143 @@ class HybridM1Runner:
 
         raw_out = self.driver.dma_read(self.out_addr, packed.n_rows * 4)
         return np.frombuffer(raw_out, dtype="<i4").astype(np.int64)
+
+    def _gemm_hw(
+        self,
+        layer_idx: int,
+        proj_name: str,
+        packed: PackedTernaryTensor,
+        x_q_2d: np.ndarray,
+    ) -> np.ndarray:
+        total_b = int(x_q_2d.shape[0])
+        n_groups = (packed.n_cols + packed.group_size - 1) // packed.group_size
+        k_pad = n_groups * packed.group_size
+        slices_per_tok = max(1, k_pad // self._hw_lanes)
+        hw_b_cap = (
+            1 if self._hw_rows <= 1 else max(1, min(16, self._tile_act_slices // slices_per_tok))
+        )
+
+        x_pad_2d = (
+            np.ascontiguousarray(x_q_2d, dtype=np.int8)
+            if k_pad == packed.n_cols
+            else np.pad(x_q_2d, ((0, 0), (0, k_pad - packed.n_cols)))
+        )
+
+        if self.schedule is not None:
+            psched = self.schedule.projections[(layer_idx, proj_name)]
+            tile_specs = [
+                (t.num_rows, t.weight_addr, t.scale_addr, t.group_size, t.shift)
+                for t in psched.tiles
+            ]
+        else:
+            slot = self._staged[f"layers.{layer_idx}.{proj_name}"]
+            row_limit = packed.n_rows if self.hw_max_rows is None else self.hw_max_rows
+            chunk_rows = max(16, (row_limit // 16) * 16) if row_limit >= 16 else max(1, row_limit)
+            row_w_bytes = slot.w_bytes // packed.n_rows
+            row_s_bytes = slot.s_bytes // packed.n_rows
+            tile_specs = [
+                (
+                    min(chunk_rows, packed.n_rows - r0),
+                    slot.w_addr + r0 * row_w_bytes,
+                    slot.s_addr + r0 * row_s_bytes,
+                    packed.group_size,
+                    packed.shift,
+                )
+                for r0 in range(0, packed.n_rows, chunk_rows)
+            ]
+
+        sub_outs: list[np.ndarray] = []
+        for b0 in range(0, total_b, hw_b_cap):
+            sub_b = min(hw_b_cap, total_b - b0)
+            if sub_b == 1:
+                sub_outs.append(self._gemv_hw(layer_idx, proj_name, packed, x_q_2d[b0])[None, :])
+                continue
+
+            self._last_act_bytes = None
+            act_bytes = x_pad_2d[b0 : b0 + sub_b].tobytes()
+            b_key = (sub_b, act_bytes)
+            can_reuse = self._last_batch_act_key == b_key
+            if not can_reuse:
+                self.driver.dma_write(self.batch_act_addr, act_bytes)
+                self._last_batch_act_key = b_key
+
+            tile_parts: list[np.ndarray] = []
+            col_off = 0
+            for t_idx, (r_cnt, w_addr, s_addr, g_sz, sh) in enumerate(tile_specs):
+                reuse = can_reuse or (t_idx > 0)
+                t_out_addr = self.batch_out_addr + col_off * sub_b * 4
+                self.driver.launch(
+                    num_rows=r_cnt,
+                    k_cols=packed.n_cols,
+                    group_size=g_sz,
+                    shift=sh,
+                    weight_addr=w_addr,
+                    scale_addr=s_addr,
+                    act_addr=0 if reuse else self.batch_act_addr,
+                    out_addr=t_out_addr,
+                    act_bank=self._cur_act_bank,
+                    reuse_acts=reuse,
+                    act_scale=1.0,
+                    req_enable=False,
+                    batch_size=sub_b,
+                )
+                self.driver.wait()
+                pm = self.driver.perf(clk_freq_hz=self.clk_freq_hz)
+                self.gemv_calls += 1
+                self.total_cycles += pm.cycles
+                self.total_bus_beats += pm.bus_beats
+                self.total_bytes_moved += pm.bytes_moved
+
+                raw_t = self.driver.dma_read(t_out_addr, sub_b * r_cnt * 4)
+                tile_parts.append(
+                    np.frombuffer(raw_t, dtype="<i4").reshape(sub_b, r_cnt).astype(np.int64)
+                )
+                col_off += r_cnt
+
+            sub_outs.append(
+                tile_parts[0] if len(tile_parts) == 1 else np.concatenate(tile_parts, axis=1)
+            )
+
+        return sub_outs[0] if len(sub_outs) == 1 else np.concatenate(sub_outs, axis=0)
+
+    def prefill_tokens(
+        self,
+        token_ids: Sequence[int],
+        start_pos: int,
+        kv_cache: M1KVCache,
+        *,
+        batch_size: int = 16,
+        return_all_logits: bool = False,
+        trace_hook: TraceHook | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Batched M1 prompt prefill on `TernaryAccel` (Track E `4.9` & `8.4`)."""
+        toks = [int(t) for t in token_ids]
+        if not toks:
+            raise ValueError("[setun.runtime.m1_runner] token_ids must be non-empty.")
+        if batch_size <= 1 or len(toks) == 1 or trace_hook is not None:
+            all_lg: list[np.ndarray] = []
+            logits = np.empty(0, dtype=np.float32)
+            hidden = np.empty(0, dtype=np.float32)
+            for idx, tid in enumerate(toks):
+                logits, hidden = self.forward_token(
+                    tid, pos=start_pos + idx, kv_cache=kv_cache, trace_hook=trace_hook
+                )
+                if return_all_logits:
+                    all_lg.append(logits)
+            return (np.stack(all_lg, axis=0) if return_all_logits else logits), hidden
+
+        logits_out, hidden_out = forward_m1_prefill(
+            self.model,
+            toks,
+            start_pos,
+            kv_cache,
+            mode="integer",
+            batch_size=batch_size,
+            return_all_logits=return_all_logits,
+            gemm_fn=self._gemm_hw,
+        )
+        self.forward_steps += len(toks)
+        return logits_out, hidden_out
 
     def forward_token(
         self,

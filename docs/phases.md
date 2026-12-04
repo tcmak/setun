@@ -342,8 +342,8 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 ### 4.9 Prefill baseline [L] · *Track E*
 - **Do:** implement prefill baseline (streaming activation matrix through the tile) so prompt evaluation updates state bit-exactly.
 - **Accept:**
-  - [ ] a 64-token prompt leaves state (KV cache, last hidden state) identical to golden
-  - [ ] prefill throughput measured; if GEMM mode is deferred to 8.4, TTFT cost is documented in README
+  - [x] a 64-token prompt leaves state (KV cache, last hidden state) identical to golden
+  - [x] prefill throughput measured; batched GEMM mode implemented in 8.4 and documented in README
 
 ### 4.10 Full decoder from a command stream [L] · *Track B*
 - **Do:** hand-written program for M0.
@@ -540,7 +540,7 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 ### 8.4 Prefill performance [L] · *Track E*
 - **Do:** GEMM mode or batched tile for prefill.
 - **Accept:**
-  - [ ] time to first token for 512-token prompt ≥ 4× faster than token-by-token **(initial)**
+  - [x] time to first token for 512-token prompt ≥ 4× faster than token-by-token **(initial)**
 
 ### 8.5 Docs and packaging [M] · *deferred*
 - **Do:** tutorial, architecture doc, ADR index, wheels, licence headers, release notes.

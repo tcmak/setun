@@ -128,6 +128,22 @@ class HybridM0Runner:
         self.act_addr: int = self.weight_load_report.act_addr
         self.out_addr: int = self.weight_load_report.out_addr
 
+        t_info = self.driver.read_csr("tile_info")
+        b_caps = self.driver.read_csr("buf_caps")
+        self._hw_rows: int = max(1, t_info & 0xFF)
+        self._hw_lanes: int = max(1, (t_info >> 8) & 0xFF)
+        hw_max_k = max(self._hw_lanes, b_caps & 0xFFFF)
+        self._tile_act_slices: int = max(8 * (hw_max_k // self._hw_lanes), 128)
+
+        projs_all = [getattr(ly, p) for ly in self.model.layers for p in PROJ_NAMES]
+        max_n_rows = max(p.n_rows for p in projs_all)
+        max_k_pad = max(
+            ((p.n_cols + p.group_size - 1) // p.group_size) * p.group_size for p in projs_all
+        )
+        self.batch_act_addr: int = (self.out_addr + max_n_rows * 4 + 63) & ~63
+        self.batch_out_addr: int = (self.batch_act_addr + 16 * max_k_pad + 63) & ~63
+        self._last_batch_act_key: tuple[int, bytes] | None = None
+
     def _linear_hw(self, key: str, x: np.ndarray, weight_unit_scale: float) -> np.ndarray:
         slot = self._staged[key]
         proj = slot.proj
@@ -139,6 +155,7 @@ class HybridM0Runner:
         k_pad = n_groups * proj.group_size
         x_pad = np.pad(x_q, (0, k_pad - proj.n_cols))
 
+        self._last_batch_act_key = None
         self.driver.dma_write(self.act_addr, x_pad.tobytes())
         self.driver.launch(
             num_rows=proj.n_rows,
@@ -261,6 +278,200 @@ class HybridM0Runner:
         self.forward_steps += 1
         return logits, final_hidden
 
+    def _linear_hw_batch(self, key: str, x_2d: np.ndarray, weight_unit_scale: float) -> np.ndarray:
+        bsz = int(x_2d.shape[0])
+        if bsz == 1 or self.gemv_fault_hook is not None:
+            return np.stack(
+                [self._linear_hw(key, x_2d[b], weight_unit_scale) for b in range(bsz)],
+                axis=0,
+            )
+        slot = self._staged[key]
+        proj = slot.proj
+        q_pairs = [quantize_activation_int8(x_2d[b]) for b in range(bsz)]
+        scales = [p[1] for p in q_pairs]
+        if all(sc == 0.0 for sc in scales):
+            return np.zeros((bsz, proj.n_rows), dtype=np.float32)
+
+        n_groups = (proj.n_cols + proj.group_size - 1) // proj.group_size
+        k_pad = n_groups * proj.group_size
+        slices_per_tok = max(1, k_pad // self._hw_lanes)
+        hw_b_cap = (
+            1 if self._hw_rows <= 1 else max(1, min(16, self._tile_act_slices // slices_per_tok))
+        )
+        x_q_2d = np.stack([p[0] for p in q_pairs], axis=0)
+        x_pad_2d = (
+            np.ascontiguousarray(x_q_2d, dtype=np.int8)
+            if k_pad == proj.n_cols
+            else np.pad(x_q_2d, ((0, 0), (0, k_pad - proj.n_cols)))
+        )
+
+        out_f32 = np.zeros((bsz, proj.n_rows), dtype=np.float32)
+        for b0 in range(0, bsz, hw_b_cap):
+            sub_b = min(hw_b_cap, bsz - b0)
+            if sub_b == 1:
+                out_f32[b0] = self._linear_hw(key, x_2d[b0], weight_unit_scale)
+                continue
+            act_bytes = x_pad_2d[b0 : b0 + sub_b].tobytes()
+            b_key = (sub_b, act_bytes)
+            can_reuse = self._last_batch_act_key == b_key
+            if not can_reuse:
+                self.driver.dma_write(self.batch_act_addr, act_bytes)
+                self._last_batch_act_key = b_key
+            self.driver.launch(
+                num_rows=proj.n_rows,
+                k_cols=proj.n_cols,
+                group_size=proj.group_size,
+                shift=proj.shift,
+                weight_addr=slot.w_addr,
+                scale_addr=slot.s_addr,
+                act_addr=0 if can_reuse else self.batch_act_addr,
+                out_addr=self.batch_out_addr,
+                reuse_acts=can_reuse,
+                act_scale=1.0,
+                req_enable=False,
+                batch_size=sub_b,
+            )
+            self.driver.wait()
+            pm = self.driver.perf(clk_freq_hz=self.clk_freq_hz)
+            self.gemv_calls += 1
+            self.total_cycles += pm.cycles
+            self.total_bus_beats += pm.bus_beats
+            self.total_bytes_moved += pm.bytes_moved
+
+            raw_y = self.driver.dma_read(self.batch_out_addr, sub_b * proj.n_rows * 4)
+            y_2d = np.frombuffer(raw_y, dtype="<i4").reshape(sub_b, proj.n_rows)
+            for t in range(sub_b):
+                sc = scales[b0 + t]
+                if sc != 0.0:
+                    out_f32[b0 + t] = (
+                        y_2d[t].astype(np.float32) * np.float32(sc * weight_unit_scale)
+                    ).astype(np.float32)
+        return out_f32
+
+    def prefill_tokens(
+        self,
+        token_ids: Sequence[int],
+        start_pos: int,
+        kv_cache: KVCache,
+        *,
+        batch_size: int = 16,
+        return_all_logits: bool = False,
+        trace_hook: TraceHook | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Batched M0 prompt prefill on `TernaryAccel` (Task `4.9`)."""
+        toks = [int(t) for t in token_ids]
+        if not toks:
+            raise ValueError("token_ids must be non-empty")
+        if (
+            batch_size <= 1
+            or len(toks) == 1
+            or trace_hook is not None
+            or self.gemv_fault_hook is not None
+        ):
+            all_lg: list[np.ndarray] = []
+            logits = np.empty(0, dtype=np.float32)
+            hidden = np.empty(0, dtype=np.float32)
+            for idx, tid in enumerate(toks):
+                logits, hidden = self.forward_token(
+                    tid, pos=start_pos + idx, kv_cache=kv_cache, trace_hook=trace_hook
+                )
+                if return_all_logits:
+                    all_lg.append(logits)
+            return (np.stack(all_lg, axis=0) if return_all_logits else logits), hidden
+
+        cfg = self.model.config
+        for tid in toks:
+            if not (0 <= tid < cfg.vocab_size):
+                raise ValueError(f"token_id {tid} out of range [0, {cfg.vocab_size})")
+
+        kv_repeat = cfg.n_heads // cfg.n_kv_heads
+        attn_scale = 1.0 / np.sqrt(float(cfg.head_dim))
+        head_scale = np.float32(1.0 / np.sqrt(float(cfg.d_model)))
+        emb_f32 = self.model.tok_embeddings.astype(np.float32)
+
+        all_logits: list[np.ndarray] = []
+        final_hidden = np.empty(0, dtype=np.float32)
+        logits = np.empty(0, dtype=np.float32)
+
+        for c0 in range(0, len(toks), batch_size):
+            chunk = toks[c0 : c0 + batch_size]
+            bsz = len(chunk)
+            h_b = [self.model.tok_embeddings[tid].astype(np.float32).copy() for tid in chunk]
+
+            for l_idx, layer in enumerate(self.model.layers):
+                prefix = f"layers.{l_idx}"
+                h_norm_2d = np.stack(
+                    [rms_norm(h_b[t], layer.attn_norm, cfg.rms_eps) for t in range(bsz)],
+                    axis=0,
+                )
+                q_2d = self._linear_hw_batch(f"{prefix}.q_proj", h_norm_2d, layer.weight_unit_scale)
+                k_2d = self._linear_hw_batch(f"{prefix}.k_proj", h_norm_2d, layer.weight_unit_scale)
+                v_2d = self._linear_hw_batch(f"{prefix}.v_proj", h_norm_2d, layer.weight_unit_scale)
+
+                attn_cats: list[np.ndarray] = []
+                for t in range(bsz):
+                    pos = start_pos + c0 + t
+                    q = rms_norm(
+                        q_2d[t].reshape(cfg.n_heads, cfg.head_dim), layer.q_norm, cfg.rms_eps
+                    )
+                    k = rms_norm(
+                        k_2d[t].reshape(cfg.n_kv_heads, cfg.head_dim), layer.k_norm, cfg.rms_eps
+                    )
+                    v = v_2d[t].reshape(cfg.n_kv_heads, cfg.head_dim)
+                    q = apply_rope(q, pos=pos, theta=cfg.rope_theta)
+                    k = apply_rope(k, pos=pos, theta=cfg.rope_theta)
+                    kv_cache.k[l_idx] = np.concatenate([kv_cache.k[l_idx], k[None, :, :]], axis=0)
+                    kv_cache.v[l_idx] = np.concatenate([kv_cache.v[l_idx], v[None, :, :]], axis=0)
+                    k_seq = kv_cache.k[l_idx]
+                    v_seq = kv_cache.v[l_idx]
+                    attn_heads = np.zeros((cfg.n_heads, cfg.head_dim), dtype=np.float32)
+                    for h_idx in range(cfg.n_heads):
+                        kv_idx = h_idx // kv_repeat
+                        scores = (k_seq[:, kv_idx, :] @ q[h_idx]) * np.float32(attn_scale)
+                        probs = softmax(scores)
+                        attn_heads[h_idx] = probs @ v_seq[:, kv_idx, :]
+                    attn_cats.append(attn_heads.reshape(-1))
+
+                o_2d = self._linear_hw_batch(
+                    f"{prefix}.o_proj", np.stack(attn_cats, axis=0), layer.weight_unit_scale
+                )
+                h_b = [(h_b[t] + o_2d[t]).astype(np.float32) for t in range(bsz)]
+
+                ffn_in_2d = np.stack(
+                    [rms_norm(h_b[t], layer.ffn_norm, cfg.rms_eps) for t in range(bsz)],
+                    axis=0,
+                )
+                gate_2d = self._linear_hw_batch(
+                    f"{prefix}.gate_proj", ffn_in_2d, layer.weight_unit_scale
+                )
+                up_2d = self._linear_hw_batch(
+                    f"{prefix}.up_proj", ffn_in_2d, layer.weight_unit_scale
+                )
+                ffn_hid_2d = np.stack(
+                    [(silu(gate_2d[t]) * up_2d[t]).astype(np.float32) for t in range(bsz)],
+                    axis=0,
+                )
+                down_2d = self._linear_hw_batch(
+                    f"{prefix}.down_proj", ffn_hid_2d, layer.weight_unit_scale
+                )
+                h_b = [(h_b[t] + down_2d[t]).astype(np.float32) for t in range(bsz)]
+
+            if return_all_logits:
+                for t in range(bsz):
+                    fh = rms_norm(h_b[t], self.model.final_norm, cfg.rms_eps)
+                    lg = ((emb_f32 @ fh) * head_scale).astype(np.float32)
+                    all_logits.append(lg)
+                    final_hidden = fh
+                    logits = lg
+            elif c0 + bsz == len(toks):
+                final_hidden = rms_norm(h_b[-1], self.model.final_norm, cfg.rms_eps)
+                logits = ((emb_f32 @ final_hidden) * head_scale).astype(np.float32)
+
+        self.forward_steps += len(toks)
+        if return_all_logits:
+            return np.stack(all_logits, axis=0), final_hidden
+        return logits, final_hidden
+
     def summary(
         self,
         prompt_tokens: Sequence[int],
@@ -298,6 +509,7 @@ class HybridM0Runner:
         *,
         on_token: Callable[[int], None] | None = None,
         trace_hook: TraceHook | None = None,
+        prefill_batch_size: int = 1,
     ) -> tuple[list[int], np.ndarray, np.ndarray, HybridDecodeSummary]:
         if not prompt_tokens:
             raise ValueError("prompt_tokens must be non-empty")
@@ -309,11 +521,22 @@ class HybridM0Runner:
         logits = np.zeros(self.model.config.vocab_size, dtype=np.float32)
         hidden = np.zeros(self.model.config.d_model, dtype=np.float32)
 
-        for tok in prompt_tokens:
-            logits, hidden = self.forward_token(
-                int(tok), pos=pos, kv_cache=kv_cache, trace_hook=trace_hook
+        if (
+            len(prompt_tokens) > 1
+            and prefill_batch_size > 1
+            and trace_hook is None
+            and self.gemv_fault_hook is None
+        ):
+            logits, hidden = self.prefill_tokens(
+                prompt_tokens, start_pos=0, kv_cache=kv_cache, batch_size=prefill_batch_size
             )
-            pos += 1
+            pos = len(prompt_tokens)
+        else:
+            for tok in prompt_tokens:
+                logits, hidden = self.forward_token(
+                    int(tok), pos=pos, kv_cache=kv_cache, trace_hook=trace_hook
+                )
+                pos += 1
 
         generated: list[int] = []
         for _ in range(max_new_tokens):

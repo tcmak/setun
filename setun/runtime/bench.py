@@ -153,12 +153,17 @@ def run_benchmark(
     csr_json: Path | None = None,
     verify_weights: bool | None = None,
     ddr_manifest: Path | None = None,
+    prefill_batch_size: int = 16,
 ) -> BenchmarkResult:
     """Execute a single-command prefill + decode + reference-PPL benchmark run."""
     p_path = Path(model_path)
     p_ids = [int(t) for t in prompt_tokens]
     if not p_ids:
         raise ValueError("[setun.runtime.bench] prompt_tokens must be non-empty.")
+    if prefill_batch_size < 1:
+        raise ValueError(
+            f"[setun.runtime.bench] prefill_batch_size must be >= 1, got {prefill_batch_size}."
+        )
     if max_new_tokens < 1:
         raise ValueError(
             f"[setun.runtime.bench] max_new_tokens must be >= 1, got {max_new_tokens}."
@@ -219,9 +224,21 @@ def run_benchmark(
             c_pf0 = runner.total_cycles
             t_pf0 = time.perf_counter()
             logits = np.empty(0, dtype=np.float32)
-            for pos, tok in enumerate(p_ids):
-                logits, _ = runner.forward_token(tok, pos=pos, kv_cache=kv_hw)
-                hw_logits_seq.append(logits.copy())
+            if len(p_ids) > 1 and prefill_batch_size > 1:
+                pf_lg_2d, _ = runner.prefill_tokens(
+                    p_ids,
+                    start_pos=0,
+                    kv_cache=kv_hw,
+                    batch_size=prefill_batch_size,
+                    return_all_logits=True,
+                )
+                for b_i in range(len(p_ids)):
+                    hw_logits_seq.append(pf_lg_2d[b_i].copy())
+                logits = pf_lg_2d[-1]
+            else:
+                for pos, tok in enumerate(p_ids):
+                    logits, _ = runner.forward_token(tok, pos=pos, kv_cache=kv_hw)
+                    hw_logits_seq.append(logits.copy())
             generated = [argmax_sample(logits)]
             wall_ttft_s = max(time.perf_counter() - t_pf0, 1e-9)
             prefill_cycles = runner.total_cycles - c_pf0
@@ -273,9 +290,21 @@ def run_benchmark(
             c_pf0 = runner0.total_cycles
             t_pf0 = time.perf_counter()
             logits = np.empty(0, dtype=np.float32)
-            for pos, tok in enumerate(p_ids):
-                logits, _ = runner0.forward_token(tok, pos=pos, kv_cache=kv0_hw)
-                hw_logits_seq.append(logits.copy())
+            if len(p_ids) > 1 and prefill_batch_size > 1:
+                pf0_lg_2d, _ = runner0.prefill_tokens(
+                    p_ids,
+                    start_pos=0,
+                    kv_cache=kv0_hw,
+                    batch_size=prefill_batch_size,
+                    return_all_logits=True,
+                )
+                for b_i in range(len(p_ids)):
+                    hw_logits_seq.append(pf0_lg_2d[b_i].copy())
+                logits = pf0_lg_2d[-1]
+            else:
+                for pos, tok in enumerate(p_ids):
+                    logits, _ = runner0.forward_token(tok, pos=pos, kv_cache=kv0_hw)
+                    hw_logits_seq.append(logits.copy())
             generated = [argmax_sample(logits)]
             wall_ttft_s = max(time.perf_counter() - t_pf0, 1e-9)
             prefill_cycles = runner0.total_cycles - c_pf0

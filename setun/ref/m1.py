@@ -32,11 +32,13 @@ from setun.ref.ops import (
     softmax_ref,
     subln_ref,
     swiglu_ref,
+    tile_gemm_fast,
     tile_gemv_fast,
 )
 
 TraceHook = Callable[[str, np.ndarray], None]
 GemvHook = Callable[[int, str, PackedTernaryTensor, np.ndarray], np.ndarray]
+GemmHook = Callable[[int, str, PackedTernaryTensor, np.ndarray], np.ndarray]
 
 PROJ_ORDER = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 
@@ -551,3 +553,262 @@ def evaluate_m1_perplexity_and_agreement(
         "ppl_rel_delta_pct": rel_pct,
         "top1_agreement": agree / float(n_pred),
     }
+
+
+def _run_m1_linear_batch(
+    unpacked_cache: dict[object, object],
+    layer_idx: int,
+    proj_name: str,
+    packed: PackedTernaryTensor,
+    weight_unit_scale: float,
+    x_2d: np.ndarray,
+    *,
+    mode: str,
+    lanes: int,
+    gemm_fn: GemmHook | None = None,
+) -> np.ndarray:
+    bsz = x_2d.shape[0]
+    if mode == "fp32":
+        return np.stack(
+            [
+                _run_m1_linear(
+                    unpacked_cache,
+                    layer_idx,
+                    proj_name,
+                    packed,
+                    weight_unit_scale,
+                    x_2d[b],
+                    mode="fp32",
+                    lanes=lanes,
+                    gemv_fn=None,
+                )
+                for b in range(bsz)
+            ],
+            axis=0,
+        )
+
+    q_pairs = [quantize_dynamic_int8(x_2d[b], symmetric=True) for b in range(bsz)]
+    act_scales = [p[1] for p in q_pairs]
+    if all(sc == 0.0 for sc in act_scales):
+        return np.zeros((bsz, packed.n_rows), dtype=np.float32)
+
+    x_q_2d = np.stack([p[0] for p in q_pairs], axis=0)
+    if gemm_fn is not None:
+        y_i64_2d = gemm_fn(layer_idx, proj_name, packed, x_q_2d)
+    else:
+        w_unp, s_unp, _ = _get_unpacked(unpacked_cache, layer_idx, proj_name, packed)  # type: ignore[arg-type]
+        y_i64_2d = tile_gemm_fast(
+            w_unp,
+            x_q_2d,
+            s_unp,
+            group_size=packed.group_size,
+            lanes=lanes,
+            rows=4,
+            shift=packed.shift,
+        )
+
+    out = np.zeros((bsz, packed.n_rows), dtype=np.float32)
+    for b in range(bsz):
+        if act_scales[b] != 0.0:
+            out[b] = (
+                y_i64_2d[b].astype(np.float32) * np.float32(act_scales[b] * weight_unit_scale)
+            ).astype(np.float32)
+    return out
+
+
+def forward_m1_prefill(
+    model: M1Model,
+    token_ids: Sequence[int],
+    start_pos: int,
+    kv_cache: M1KVCache,
+    *,
+    mode: str = "integer",
+    batch_size: int = 16,
+    return_all_logits: bool = False,
+    gemm_fn: GemmHook | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Batched M1 prompt prefill, 0-ULP bit-identical to sequential `forward_m1_token`."""
+    cfg = model.config
+    if mode not in ("integer", "fp32"):
+        raise ValueError(
+            f"[setun.ref.m1:forward_m1_prefill] mode must be 'integer' or 'fp32', got {mode!r}."
+        )
+    toks = [int(t) for t in token_ids]
+    if not toks:
+        raise ValueError("[setun.ref.m1:forward_m1_prefill] token_ids must be non-empty.")
+    if batch_size < 1:
+        raise ValueError(
+            f"[setun.ref.m1:forward_m1_prefill] batch_size must be >= 1, got {batch_size}."
+        )
+    if start_pos < 0 or start_pos + len(toks) > cfg.max_seq_len:
+        raise ValueError(
+            f"[setun.ref.m1:forward_m1_prefill] span [{start_pos}, {start_pos + len(toks)}) "
+            f"exceeds max_seq_len={cfg.max_seq_len}."
+        )
+    for tid in toks:
+        if not (0 <= tid < cfg.vocab_size):
+            raise ValueError(
+                f"[setun.ref.m1:forward_m1_prefill] token_id={tid} out of [0, {cfg.vocab_size})."
+            )
+
+    kv_rep = cfg.n_heads // cfg.n_kv_heads
+    attn_scale = np.float32(1.0 / math.sqrt(float(cfg.head_dim)))
+    head_mat = model.tok_embeddings if model.lm_head is None else model.lm_head
+
+    all_logits: list[np.ndarray] = []
+    last_hidden = np.empty(0, dtype=np.float32)
+    last_logits = np.empty(0, dtype=np.float32)
+
+    for c0 in range(0, len(toks), batch_size):
+        chunk = toks[c0 : c0 + batch_size]
+        bsz = len(chunk)
+        h_b = [model.tok_embeddings[tid].astype(np.float32).copy() for tid in chunk]
+
+        for b_idx, ly in enumerate(model.layers):
+            h_norm_2d = np.stack(
+                [rmsnorm_ref(h_b[t], ly.attn_norm, eps=cfg.rms_eps) for t in range(bsz)],
+                axis=0,
+            )
+            q_2d = _run_m1_linear_batch(
+                model.unpacked_cache,
+                b_idx,
+                "q_proj",
+                ly.q_proj,
+                ly.proj_scales["q_proj"],
+                h_norm_2d,
+                mode=mode,
+                lanes=cfg.lanes,
+                gemm_fn=gemm_fn,
+            )
+            k_2d = _run_m1_linear_batch(
+                model.unpacked_cache,
+                b_idx,
+                "k_proj",
+                ly.k_proj,
+                ly.proj_scales["k_proj"],
+                h_norm_2d,
+                mode=mode,
+                lanes=cfg.lanes,
+                gemm_fn=gemm_fn,
+            )
+            v_2d = _run_m1_linear_batch(
+                model.unpacked_cache,
+                b_idx,
+                "v_proj",
+                ly.v_proj,
+                ly.proj_scales["v_proj"],
+                h_norm_2d,
+                mode=mode,
+                lanes=cfg.lanes,
+                gemm_fn=gemm_fn,
+            )
+
+            attn_outs: list[np.ndarray] = []
+            for t in range(bsz):
+                pos = start_pos + c0 + t
+                q_h = q_2d[t].reshape(cfg.n_heads, cfg.head_dim)
+                k_h = k_2d[t].reshape(cfg.n_kv_heads, cfg.head_dim)
+                v_h = v_2d[t].reshape(cfg.n_kv_heads, cfg.head_dim)
+                if ly.q_norm is not None:
+                    q_h = rmsnorm_ref(q_h, ly.q_norm, eps=cfg.rms_eps)
+                if ly.k_norm is not None:
+                    k_h = rmsnorm_ref(k_h, ly.k_norm, eps=cfg.rms_eps)
+                q_r = apply_rope_ref(q_h, model.rope_cos, model.rope_sin, pos)
+                k_r = apply_rope_ref(k_h, model.rope_cos, model.rope_sin, pos)
+                kv_cache.k_cache[b_idx, pos] = k_r
+                kv_cache.v_cache[b_idx, pos] = v_h
+
+                k_seq = kv_cache.k_cache[b_idx, : pos + 1]
+                v_seq = kv_cache.v_cache[b_idx, : pos + 1]
+                if kv_rep > 1:
+                    k_seq = np.repeat(k_seq, kv_rep, axis=1)
+                    v_seq = np.repeat(v_seq, kv_rep, axis=1)
+                scores = np.einsum("hd,thd->ht", q_r, k_seq, optimize=True) * attn_scale
+                probs = softmax_ref(scores, axis=-1, mode="fp32")
+                a_out = (
+                    np.einsum("ht,thd->hd", probs, v_seq, optimize=True)
+                    .reshape(-1)
+                    .astype(np.float32)
+                )
+                if ly.attn_sub_norm is not None:
+                    a_out = subln_ref(a_out, ly.attn_sub_norm, eps=cfg.rms_eps)
+                attn_outs.append(a_out)
+
+            o_2d = _run_m1_linear_batch(
+                model.unpacked_cache,
+                b_idx,
+                "o_proj",
+                ly.o_proj,
+                ly.proj_scales["o_proj"],
+                np.stack(attn_outs, axis=0),
+                mode=mode,
+                lanes=cfg.lanes,
+                gemm_fn=gemm_fn,
+            )
+            h_b = [(h_b[t] + o_2d[t]).astype(np.float32) for t in range(bsz)]
+
+            ffn_in_2d = np.stack(
+                [rmsnorm_ref(h_b[t], ly.ffn_norm, eps=cfg.rms_eps) for t in range(bsz)],
+                axis=0,
+            )
+            gate_2d = _run_m1_linear_batch(
+                model.unpacked_cache,
+                b_idx,
+                "gate_proj",
+                ly.gate_proj,
+                ly.proj_scales["gate_proj"],
+                ffn_in_2d,
+                mode=mode,
+                lanes=cfg.lanes,
+                gemm_fn=gemm_fn,
+            )
+            up_2d = _run_m1_linear_batch(
+                model.unpacked_cache,
+                b_idx,
+                "up_proj",
+                ly.up_proj,
+                ly.proj_scales["up_proj"],
+                ffn_in_2d,
+                mode=mode,
+                lanes=cfg.lanes,
+                gemm_fn=gemm_fn,
+            )
+
+            ffn_acts: list[np.ndarray] = []
+            for t in range(bsz):
+                fa = (
+                    swiglu_ref(gate_2d[t], up_2d[t])
+                    if cfg.hidden_act == "silu"
+                    else relu2_glu_ref(gate_2d[t], up_2d[t])
+                )
+                if ly.ffn_sub_norm is not None:
+                    fa = subln_ref(fa, ly.ffn_sub_norm, eps=cfg.rms_eps)
+                ffn_acts.append(fa)
+
+            down_2d = _run_m1_linear_batch(
+                model.unpacked_cache,
+                b_idx,
+                "down_proj",
+                ly.down_proj,
+                ly.proj_scales["down_proj"],
+                np.stack(ffn_acts, axis=0),
+                mode=mode,
+                lanes=cfg.lanes,
+                gemm_fn=gemm_fn,
+            )
+            h_b = [(h_b[t] + down_2d[t]).astype(np.float32) for t in range(bsz)]
+
+        if return_all_logits:
+            for t in range(bsz):
+                hf = rmsnorm_ref(h_b[t], model.final_norm, eps=cfg.rms_eps)
+                lg = (head_mat @ hf).astype(np.float32)
+                all_logits.append(lg)
+                last_hidden = hf
+                last_logits = lg
+        elif c0 + bsz == len(toks):
+            last_hidden = rmsnorm_ref(h_b[-1], model.final_norm, eps=cfg.rms_eps)
+            last_logits = (head_mat @ last_hidden).astype(np.float32)
+
+    if return_all_logits:
+        return np.stack(all_logits, axis=0), last_hidden
+    return last_logits, last_hidden

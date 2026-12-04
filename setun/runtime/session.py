@@ -49,7 +49,7 @@ class SessionTurnResult:
 class M1Session:
     """Stateful KV-cached multi-turn decoder session backed by a staged HybridM1Runner."""
 
-    def __init__(self, runner: HybridM1Runner) -> None:
+    def __init__(self, runner: HybridM1Runner, prefill_batch_size: int = 1) -> None:
         self.runner = runner
         self.model = runner.model
         self.kv_cache = M1KVCache.empty(self.model.config)
@@ -57,6 +57,7 @@ class M1Session:
         self._kv_len: int = 0
         self._last_logits: np.ndarray | None = None
         self._last_turn: SessionTurnResult | None = None
+        self.prefill_batch_size: int = max(1, int(prefill_batch_size))
         self.turn_count: int = 0
 
     @property
@@ -125,14 +126,25 @@ class M1Session:
         if self._kv_len == len(self._history) and self._last_logits is None:
             self._kv_len -= 1
 
-        prefill_steps = 0
-        while self._kv_len < len(self._history):
-            tok = self._history[self._kv_len]
-            self._last_logits, _ = self.runner.forward_token(
-                tok, pos=self._kv_len, kv_cache=self.kv_cache, trace_hook=trace_hook
+        rem_pf = len(self._history) - self._kv_len
+        if rem_pf > 1 and self.prefill_batch_size > 1 and trace_hook is None:
+            self._last_logits, _ = self.runner.prefill_tokens(
+                self._history[self._kv_len :],
+                start_pos=self._kv_len,
+                kv_cache=self.kv_cache,
+                batch_size=self.prefill_batch_size,
             )
-            self._kv_len += 1
-            prefill_steps += 1
+            self._kv_len = len(self._history)
+            prefill_steps = rem_pf
+        else:
+            prefill_steps = 0
+            while self._kv_len < len(self._history):
+                tok = self._history[self._kv_len]
+                self._last_logits, _ = self.runner.forward_token(
+                    tok, pos=self._kv_len, kv_cache=self.kv_cache, trace_hook=trace_hook
+                )
+                self._kv_len += 1
+                prefill_steps += 1
 
         assert self._last_logits is not None
         generated: list[int] = []
