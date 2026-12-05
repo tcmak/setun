@@ -320,3 +320,152 @@ def test_de10nano_soc_bridge_modes_and_ddr_window(tmp_path: Path) -> None:
     v_txt = next((out / "gateware").glob("*.v")).read_text("utf-8")
     assert "hps_bridges_f2sdram_address" in v_txt
     assert "hps_bridges_lwhps_address" in v_txt
+
+
+def test_de10nano_quartus_qsys_sof_rbf_and_sta_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify scripted Qsys altera_hps + Quartus .sof/.rbf/STA pipeline & 0-DSP/WNS guards."""
+    import subprocess
+
+    import scripts.fpga_build as fb
+    from scripts.fpga_build import compute_de10nano_quartus_report
+
+    # 1. Direct STA/Fitter report parser guards (0-DSP, missing Fmax, negative slack)
+    sample_fit = (
+        "Logic utilization (in ALMs) : 9,420 / 41,910 ( 22 % )\n"
+        "Total registers : 7,128\n"
+        "Total RAM Blocks : 47 / 553 ( 8 % )\n"
+        "Total DSP Blocks : 0 / 112 ( 0 % )\n"
+    )
+    sample_sta = (
+        "; Fmax ; Restricted Fmax ; Clock Name ;\n"
+        "; 114.25 MHz ; 114.25 MHz ; u_soc|main_crg_cd_sys_clk ;\n"
+        "Slack : 1.247\n"
+    )
+    with pytest.raises(RuntimeError, match="0-DSP invariant violated"):
+        compute_de10nano_quartus_report(
+            "Total DSP Blocks : 2 / 112\n",
+            sample_sta,
+            target_mhz=100.0,
+            seed=1,
+            nodsp=True,
+            sof_sha256="aa" * 32,
+            rbf_sha256="bb" * 32,
+        )
+    with pytest.raises(RuntimeError, match="Could not parse Fmax"):
+        compute_de10nano_quartus_report(
+            sample_fit,
+            "empty report",
+            target_mhz=100.0,
+            seed=1,
+            nodsp=True,
+            sof_sha256="aa" * 32,
+            rbf_sha256="bb" * 32,
+        )
+    with pytest.raises(TimingClosureError):
+        compute_de10nano_quartus_report(
+            sample_fit,
+            "; 88.50 MHz ; 88.50 MHz ; sys_clk ;\nSlack : -1.299\n",
+            target_mhz=100.0,
+            seed=1,
+            nodsp=True,
+            sof_sha256="aa" * 32,
+            rbf_sha256="bb" * 32,
+            strict_timing=True,
+        )
+    no_slack_rep = compute_de10nano_quartus_report(
+        sample_fit,
+        "; 110.00 MHz ; 110.00 MHz ; sys_clk ;\n",
+        target_mhz=100.0,
+        seed=1,
+        nodsp=True,
+        sof_sha256="aa" * 32,
+        rbf_sha256="bb" * 32,
+    )
+    assert no_slack_rep["sys_wns_ns"] > 0.0
+
+    with pytest.raises(ValueError, match="unsupported toolchain"):
+        build_board(board="de10nano", toolchain="vivado", output_dir=tmp_path / "bad_tc")
+
+    # 2. Full mocked --toolchain auto -> quartus build (with pin_assignments.tcl + .sof + .rbf)
+    rep_dir = tmp_path / "reports_q"
+    rep_dir.mkdir()
+    arch_dir = tmp_path / "arch_q"
+    monkeypatch.setattr(fb, "REPORTS_DIR", rep_dir)
+    monkeypatch.setattr(fb, "ARCHIVE_ROOT", arch_dir)
+    monkeypatch.setattr(fb.shutil, "which", lambda name: f"/opt/intelFPGA/bin/{name}")
+
+    executed_cmds: list[list[str]] = []
+    real_q_run = subprocess.run
+
+    def _fake_quartus_run(cmd: list[str], **kwargs: object):
+        exe = Path(cmd[0]).name
+        if not exe.startswith(("qsys-", "quartus_")):
+            return real_q_run(cmd, **kwargs)
+        executed_cmds.append(list(cmd))
+        cwd = Path(str(kwargs["cwd"]))
+        if exe == "qsys-script":
+            assert (cwd / "create_setun_hps.tcl").exists()
+            (cwd / "setun_cyclonev_hps.qsys").write_text("<qsys/>", "utf-8")
+        elif exe == "qsys-generate":
+            sub = cwd / "setun_cyclonev_hps" / "synthesis" / "submodules"
+            sub.mkdir(parents=True, exist_ok=True)
+            (sub / "hps_sdram_p0_pin_assignments.tcl").write_text("# pins\n", "utf-8")
+        elif exe == "quartus_fit":
+            of = cwd / "output_files"
+            of.mkdir(exist_ok=True)
+            (of / "setun_de10nano.fit.summary").write_text(sample_fit, "utf-8")
+        elif exe == "quartus_asm":
+            of = cwd / "output_files"
+            of.mkdir(exist_ok=True)
+            (of / "setun_de10nano.sof").write_bytes(b"SOF_IMAGE_BYTES")
+        elif exe == "quartus_sta" and "-t" not in cmd:
+            of = cwd / "output_files"
+            of.mkdir(exist_ok=True)
+            (of / "setun_de10nano.sta.rpt").write_text(sample_sta, "utf-8")
+        elif exe == "quartus_cpf":
+            assert "bitstream_compression=on" in cmd
+            (cwd / "output_files" / "setun_de10nano.rbf").write_bytes(b"COMPRESSED_RBF_BYTES")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(fb.subprocess, "run", _fake_quartus_run)
+
+    fb.main(
+        [
+            "--board",
+            "de10nano",
+            "--toolchain",
+            "auto",
+            "--output-dir",
+            str(tmp_path / "de10_q"),
+            "--rows",
+            "1",
+            "--lanes",
+            "16",
+            "--group-size",
+            "16",
+            "--strict-timing",
+            "--with-uartbone",
+            "--archive",
+        ]
+    )
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json["toolchain"] == "quartus"
+    assert out_json["alms"] == 9420
+    assert out_json["m10k"] == 47
+    assert out_json["dsps"] == 0
+    assert out_json["sys_fmax_mhz"] == pytest.approx(114.25)
+    assert (arch_dir / "de10nano" / "setun_de10nano.sof").exists()
+    assert (arch_dir / "de10nano" / "setun_de10nano.rbf").exists()
+    exes = [Path(c[0]).name for c in executed_cmds]
+    assert exes == [
+        "qsys-script",
+        "qsys-generate",
+        "quartus_map",
+        "quartus_sta",
+        "quartus_fit",
+        "quartus_asm",
+        "quartus_sta",
+        "quartus_cpf",
+    ]

@@ -746,6 +746,7 @@ async def _cocotb_run_lwhps_offset_soc(dut) -> None:
 
 def test_lwhps_csr_bridge_and_offset_avalon_guards_migen() -> None:
     """Verify 7.3d offset DDR fencing, lwhps2fpga CSR bridge, err & timeout watchdog."""
+    assert WishboneBurstToAvalonMM(instantiate_hps_macro=True).av_addr is not None
     with pytest.raises(ValueError, match="base_word_offset"):
         WishboneBurstToAvalonMM(address_bits=8, base_word_offset=256, instantiate_hps_macro=False)
     with pytest.raises(ValueError, match="power of two"):

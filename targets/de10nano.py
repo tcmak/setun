@@ -54,6 +54,8 @@ _DE10NANO_HPS_CONDUIT_IO = [
     (
         "hps_bridges",
         0,
+        Subsignal("sys_clk_out", Pins(1)),
+        Subsignal("sys_rst_n_out", Pins(1)),
         Subsignal("f2sdram_address", Pins(28)),
         Subsignal("f2sdram_burstcount", Pins(8)),
         Subsignal("f2sdram_byteenable", Pins(4)),
@@ -193,6 +195,8 @@ class SetunDE10NanoSoC(SoCCore):
         if expose_hps_ios:
             pads = platform.request("hps_bridges")
             self.comb += [
+                pads.sys_clk_out.eq(ClockSignal("sys")),
+                pads.sys_rst_n_out.eq(~ResetSignal("sys")),
                 pads.f2sdram_address.eq(self.hps_ddr.av_addr),
                 pads.f2sdram_burstcount.eq(self.hps_ddr.av_burstcount),
                 pads.f2sdram_byteenable.eq(self.hps_ddr.av_byteenable),
