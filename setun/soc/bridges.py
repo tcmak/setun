@@ -1,10 +1,11 @@
-"""Protocol-level DRAM burst bridges and SoC attachment helpers (Task 7.3c / ADR-016).
+"""Protocol-level DRAM & SoC control bridges and attachment helpers (Tasks 7.3c & 7.3d / ADR-016).
 
-Isolates FPGA memory-controller handshakes into reusable protocol adapters so Setun
+Isolates FPGA memory-controller and HPS bridge handshakes into reusable protocol adapters so Setun
 never accumulates O(N) board-specific hacks:
-  1. WishboneBurstToAvalonMM  — Altera/Intel hard SDRAM & EMIF ports (e.g. Cyclone V f2sdram)
-  2. WishboneBurstToLiteDRAM  — Lattice/soft LiteDRAM native ports (e.g. ECPIX-5 DDR3)
-  3. attach_ternary_accel()   — Vendor-agnostic SoC mounting helper for any LiteX board
+  1. WishboneBurstToAvalonMM      — Altera/Intel hard SDRAM & EMIF ports (e.g. Cyclone V f2sdram)
+  2. AvalonMMSlaveToWishboneMaster — Altera/Intel HPS lightweight Avalon-MM CSR slave (lwhps2fpga)
+  3. WishboneBurstToLiteDRAM      — Lattice/soft LiteDRAM native ports (e.g. ECPIX-5 DDR3)
+  4. attach_ternary_accel()       — Vendor-agnostic SoC mounting helper for any LiteX board
 """
 
 from __future__ import annotations
@@ -30,13 +31,17 @@ class WishboneBurstToAvalonMM(Module):
     Converts incrementing Wishbone read bursts into pipelined multi-beat Avalon-MM
     read bursts (`burstcount = burst_words`) buffered in a synchronous FIFO so
     15-25 cycle SDRAM controller latencies are hidden behind continuous 1-word/cycle
-    streaming, with sequential burst continuation across back-to-back DMA bursts.
+    streaming, with optional `base_word_offset` + `window_words` confinement so DMA
+    is hardware-fenced to reserved physical DDR (e.g. upper 512 MiB `0x2000_0000` on
+    DE10-Nano without ever touching Linux kernel RAM at `0x0000_0000`).
     """
 
     def __init__(
         self,
         *,
         address_bits: int = 28,
+        base_word_offset: int = 0,
+        window_words: int | None = None,
         burst_words: int = 16,
         max_inflight_words: int = 48,
         fifo_depth: int = 128,
@@ -47,6 +52,25 @@ class WishboneBurstToAvalonMM(Module):
             raise ValueError("burst_words must be in [1, 128] for 8-bit Avalon burstcount.")
         if max_inflight_words + burst_words > fifo_depth:
             raise ValueError("fifo_depth must be >= max_inflight_words + burst_words.")
+        total_space_words = 1 << address_bits
+        if base_word_offset < 0 or base_word_offset >= total_space_words:
+            raise ValueError(
+                f"base_word_offset ({base_word_offset:#x}) out of [0, {total_space_words:#x})."
+            )
+        eff_window_words = (
+            (total_space_words - base_word_offset) if window_words is None else int(window_words)
+        )
+        if eff_window_words < 2 or (eff_window_words & (eff_window_words - 1)) != 0:
+            raise ValueError(f"window_words ({eff_window_words:#x}) must be a power of two >= 2.")
+        if base_word_offset + eff_window_words > total_space_words:
+            raise ValueError(
+                f"base_word_offset + window_words ({base_word_offset + eff_window_words:#x}) "
+                f"exceeds 2^address_bits ({total_space_words:#x})."
+            )
+
+        win_bits = int(math.log2(eff_window_words))
+        self.base_word_offset = base_word_offset
+        self.window_words = eff_window_words
 
         self.bus = wb = wishbone.Interface(
             data_width=32, address_width=32, addressing="word", bursting=True
@@ -67,7 +91,7 @@ class WishboneBurstToAvalonMM(Module):
         s_state = Signal(2)
         s_aborted = Signal()
         lat_we = Signal()
-        lat_addr = Signal(address_bits)
+        lat_addr = Signal(win_bits)
         lat_wdata = Signal(32)
         lat_sel = Signal(4)
         single_rdata_r = Signal(32)
@@ -75,12 +99,12 @@ class WishboneBurstToAvalonMM(Module):
         prefetch_active = Signal()
         warm = Signal()
         flushing = Signal()
-        issue_addr = Signal(address_bits)
-        head_addr = Signal(address_bits)
+        issue_addr = Signal(win_bits)
+        head_addr = Signal(win_bits)
+        local_addr = Signal(win_bits)
         inflight_beats = Signal(max=fifo_depth + burst_words + 2)
 
-        max_words = 1 << address_bits
-        rem_to_top = Signal(address_bits + 1)
+        rem_to_top = Signal(win_bits + 1)
         cmd_burst = Signal(8)
         room_ok = Signal()
         want_more = Signal()
@@ -90,7 +114,8 @@ class WishboneBurstToAvalonMM(Module):
         inflight_next = Signal(len(inflight_beats))
 
         self.comb += [
-            rem_to_top.eq(max_words - issue_addr),
+            local_addr.eq(Mux(prefetch_active, issue_addr, lat_addr)),
+            rem_to_top.eq(eff_window_words - issue_addr),
             cmd_burst.eq(Mux(rem_to_top < burst_words, rem_to_top[:8], burst_words)),
             room_ok.eq(
                 (burst_words > 1) & ((rdata_fifo.level + inflight_beats) <= max_inflight_words)
@@ -110,7 +135,7 @@ class WishboneBurstToAvalonMM(Module):
             rdata_fifo.din.eq(av_rdata),
             rdata_fifo.we.eq((prefetch_active | warm) & av_rvalid),
             rdata_fifo.re.eq(Mux(flushing, rdata_fifo.readable, pf_beat_fire)),
-            av_addr.eq(Mux(prefetch_active, issue_addr, lat_addr)),
+            av_addr.eq(Constant(base_word_offset, address_bits) + local_addr),
             av_burstcount.eq(Mux(prefetch_active, cmd_burst, Constant(1, 8))),
             av_byteenable.eq(Mux(prefetch_active | (~lat_we), Constant(0xF, 4), lat_sel)),
             av_wdata.eq(lat_wdata),
@@ -147,9 +172,7 @@ class WishboneBurstToAvalonMM(Module):
                 ).Elif(
                     wb.cyc & wb.stb,
                     If(
-                        (~wb.we)
-                        & (wb.cti == _CTI_BURST_INC)
-                        & (wb.adr[:address_bits] == head_addr),
+                        (~wb.we) & (wb.cti == _CTI_BURST_INC) & (wb.adr[:win_bits] == head_addr),
                         warm.eq(0),
                         prefetch_active.eq(1),
                     ).Else(
@@ -170,11 +193,11 @@ class WishboneBurstToAvalonMM(Module):
                     If(
                         (burst_words > 1) & (~wb.we) & (wb.cti == _CTI_BURST_INC),
                         prefetch_active.eq(1),
-                        issue_addr.eq(wb.adr[:address_bits]),
-                        head_addr.eq(wb.adr[:address_bits]),
+                        issue_addr.eq(wb.adr[:win_bits]),
+                        head_addr.eq(wb.adr[:win_bits]),
                     ).Else(
                         lat_we.eq(wb.we),
-                        lat_addr.eq(wb.adr[:address_bits]),
+                        lat_addr.eq(wb.adr[:win_bits]),
                         lat_wdata.eq(wb.dat_w),
                         lat_sel.eq(wb.sel),
                         s_state.eq(1),
@@ -229,6 +252,98 @@ class WishboneBurstToAvalonMM(Module):
                 o_readdatavalid=av_rvalid,
                 o_waitrequest=av_waitreq,
             )
+
+
+class AvalonMMSlaveToWishboneMaster(Module):
+    """32-bit Avalon-MM slave to LiteX Wishbone master CSR bridge (Task 7.3d / ADR-016).
+
+    Exposes a LiteX SoC Wishbone bus window (e.g. Setun CSRs at `soc_base_addr = 0x0`)
+    to an external Avalon-MM master such as Cyclone V's `lwhps2fpga` (`0xFF20_0000` via
+    Platform Designer `altera_avalon_mm_bridge`), with non-posted write ordering and a
+    hardware timeout watchdog so unmapped `/dev/mem` reads can never hang the HPS CPU.
+    """
+
+    def __init__(
+        self,
+        *,
+        address_bits: int = 16,
+        soc_base_addr: int = 0x0000_0000,
+        timeout_cycles: int = 4096,
+    ) -> None:
+        if not (1 <= address_bits <= 30):
+            raise ValueError(f"address_bits must be in [1, 30], got {address_bits}.")
+        if (soc_base_addr & 0x3) != 0 or soc_base_addr < 0:
+            raise ValueError(
+                f"soc_base_addr ({soc_base_addr:#x}) must be non-negative and 4-byte aligned."
+            )
+        if timeout_cycles < 4:
+            raise ValueError(f"timeout_cycles must be >= 4, got {timeout_cycles}.")
+
+        base_word = (soc_base_addr >> 2) & 0x3FFF_FFFF
+        self.address_bits = address_bits
+        self.soc_base_addr = soc_base_addr
+        self.timeout_cycles = timeout_cycles
+
+        self.av_addr = av_addr = Signal(address_bits)
+        self.av_read = av_read = Signal()
+        self.av_write = av_write = Signal()
+        self.av_wdata = av_wdata = Signal(32)
+        self.av_byteenable = av_byteenable = Signal(4, reset=0xF)
+        self.av_rdata = av_rdata = Signal(32)
+        self.av_rvalid = av_rvalid = Signal()
+        self.av_waitreq = av_waitreq = Signal()
+
+        self.wb = wb = wishbone.Interface(data_width=32, address_width=32, addressing="word")
+
+        busy = Signal()
+        lat_we = Signal()
+        lat_addr = Signal(address_bits)
+        lat_wdata = Signal(32)
+        lat_sel = Signal(4)
+        timer = Signal(max=timeout_cycles + 1)
+        timed_out = Signal()
+        wb_done = Signal()
+
+        self.comb += [
+            av_waitreq.eq(busy),
+            timed_out.eq(timer == (timeout_cycles - 1)),
+            wb_done.eq(wb.ack | wb.err | timed_out),
+            wb.adr.eq(Constant(base_word, 30) + lat_addr),
+            wb.dat_w.eq(lat_wdata),
+            wb.sel.eq(lat_sel),
+            wb.we.eq(lat_we),
+            wb.cyc.eq(busy),
+            wb.stb.eq(busy),
+        ]
+
+        self.sync += [
+            av_rvalid.eq(0),
+            If(
+                ~busy,
+                If(
+                    av_write | av_read,
+                    busy.eq(1),
+                    lat_we.eq(av_write),
+                    lat_addr.eq(av_addr),
+                    lat_wdata.eq(av_wdata),
+                    lat_sel.eq(av_byteenable),
+                    timer.eq(0),
+                ),
+            ).Else(
+                If(
+                    wb_done,
+                    busy.eq(0),
+                    timer.eq(0),
+                    If(
+                        ~lat_we,
+                        av_rdata.eq(Mux(wb.ack, wb.dat_r, Constant(0xDEADBEEF, 32))),
+                        av_rvalid.eq(1),
+                    ),
+                ).Else(
+                    timer.eq(timer + 1),
+                )
+            ),
+        ]
 
 
 class WishboneBurstToLiteDRAM(Module):

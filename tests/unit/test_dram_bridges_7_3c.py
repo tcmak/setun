@@ -8,7 +8,7 @@ import cocotb
 import numpy as np
 import pytest
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, RisingEdge
+from cocotb.triggers import ClockCycles, ReadOnly, RisingEdge
 from litex.build.generic_platform import GenericPlatform
 from litex.soc.integration.soc import SoCRegion
 from litex.soc.integration.soc_core import SoCCore
@@ -17,6 +17,7 @@ from migen import ClockDomain, If, Memory, Module, Mux, Signal
 from migen.genlib.fifo import SyncFIFOBuffered
 
 from setun.soc.bridges import (
+    AvalonMMSlaveToWishboneMaster,
     WishboneBurstToAvalonMM,
     WishboneBurstToLiteDRAM,
     attach_ternary_accel,
@@ -572,3 +573,313 @@ def test_de10nano_avalon_and_ecpix5_litedram_20cycle_latency_verilator() -> None
             toplevel=toplevel,
             testcase="_cocotb_run_bridge_soc",
         )
+
+
+class _DE10NanoOffsetBenchSoC(SoCCore):
+    """SoC exercising AvalonMMSlaveToWishboneMaster + offset WishboneBurstToAvalonMM."""
+
+    def __init__(self, *, full_mem_init: list[int], word_offset: int, window_words: int) -> None:
+        platform = _DummyPlatform()
+        self.clock_domains.cd_sys = ClockDomain("sys")
+        super().__init__(
+            platform=platform,
+            clk_freq=int(100e6),
+            cpu_type=None,
+            integrated_rom_size=0,
+            integrated_sram_size=0,
+            integrated_main_ram_size=0,
+            with_uart=False,
+            csr_data_width=32,
+            bus_bursting=True,
+            ident_version=False,
+        )
+        self.cd_sys.clk.name_override = "sys_clk"
+        self.cd_sys.rst.name_override = "sys_rst"
+
+        self.submodules.lwhps = lwhps = AvalonMMSlaveToWishboneMaster(
+            address_bits=16, soc_base_addr=0x0000_0000
+        )
+        self.lw_addr = Signal(16, name_override="lw_addr")
+        self.lw_wdata = Signal(32, name_override="lw_wdata")
+        self.lw_rdata = Signal(32, name_override="lw_rdata")
+        self.lw_be = Signal(4, name_override="lw_be")
+        self.lw_read = Signal(name_override="lw_read")
+        self.lw_write = Signal(name_override="lw_write")
+        self.lw_rvalid = Signal(name_override="lw_rvalid")
+        self.lw_waitreq = Signal(name_override="lw_waitreq")
+        self.comb += [
+            lwhps.av_addr.eq(self.lw_addr),
+            lwhps.av_wdata.eq(self.lw_wdata),
+            self.lw_rdata.eq(lwhps.av_rdata),
+            lwhps.av_byteenable.eq(self.lw_be),
+            lwhps.av_read.eq(self.lw_read),
+            lwhps.av_write.eq(self.lw_write),
+            self.lw_rvalid.eq(lwhps.av_rvalid),
+            self.lw_waitreq.eq(lwhps.av_waitreq),
+        ]
+        self.bus.add_master("lwhps2fpga", lwhps.wb)
+
+        addr_bits = int(np.ceil(np.log2(max(len(full_mem_init), 4))))
+        self.submodules.dram_bridge = WishboneBurstToAvalonMM(
+            address_bits=addr_bits,
+            base_word_offset=word_offset,
+            window_words=window_words,
+            burst_words=16,
+            max_inflight_words=48,
+            fifo_depth=128,
+            instantiate_hps_macro=False,
+        )
+        self.submodules.sdram = _AvalonLatencySDRAM(self.dram_bridge, full_mem_init, latency=20)
+        self.bus.add_slave(
+            "main_ram",
+            self.dram_bridge.bus,
+            SoCRegion(origin=0x40000000, size=window_words * 4, mode="rwx"),
+        )
+        attach_ternary_accel(self, rows=4, lanes=64, group_size=128, max_k=512, max_rows=256)
+
+        # Secondary readback master on full physical SDRAM to verify kernel-RAM canary integrity
+        self.chk_addr = Signal(addr_bits, name_override="chk_addr")
+        self.chk_rdata = Signal(32, name_override="chk_rdata")
+        chk_port = self.sdram.mem.get_port(async_read=True)
+        self.specials += chk_port
+        self.comb += [
+            chk_port.adr.eq(self.chk_addr),
+            self.chk_rdata.eq(chk_port.dat_r),
+        ]
+        self.finalize()
+
+
+async def _avmm_lw_write(dut, byte_addr: int, val: int) -> None:
+    dut.lw_addr.value = (byte_addr >> 2) & 0xFFFF
+    dut.lw_wdata.value = val & 0xFFFFFFFF
+    dut.lw_be.value = 0xF
+    dut.lw_write.value = 1
+    while True:
+        await ReadOnly()
+        accepted = int(dut.lw_waitreq.value) == 0
+        await RisingEdge(dut.sys_clk)
+        if accepted:
+            break
+    dut.lw_write.value = 0
+
+
+async def _avmm_lw_read(dut, byte_addr: int) -> int:
+    dut.lw_addr.value = (byte_addr >> 2) & 0xFFFF
+    dut.lw_be.value = 0xF
+    dut.lw_read.value = 1
+    while True:
+        await ReadOnly()
+        accepted = int(dut.lw_waitreq.value) == 0
+        await RisingEdge(dut.sys_clk)
+        if accepted:
+            break
+    dut.lw_read.value = 0
+    for _ in range(4096):
+        await ReadOnly()
+        if int(dut.lw_rvalid.value) == 1:
+            val = int(dut.lw_rdata.value)
+            await RisingEdge(dut.sys_clk)
+            return val
+        await RisingEdge(dut.sys_clk)
+    raise AssertionError(f"Timed out waiting for lw_rvalid at {byte_addr:#x}")
+
+
+@cocotb.test()
+async def _cocotb_run_lwhps_offset_soc(dut) -> None:
+    cocotb.start_soon(Clock(dut.sys_clk, 10, units="ns").start())
+    dut.sys_rst.value = 1
+    dut.lw_read.value = 0
+    dut.lw_write.value = 0
+    dut.lw_be.value = 0xF
+    await ClockCycles(dut.sys_clk, 5)
+    dut.sys_rst.value = 0
+    await ClockCycles(dut.sys_clk, 5)
+
+    addrs, offs = _extract_csr_map()
+    _, expected, meta = _build_gemv_fixture()
+
+    cfg_word = (meta["n_rows"] << offs["cfg_num_rows"]) | (3 << offs["cfg_shift"])
+    dim_word = (meta["group_size"] << offs["dim_k_group_size"]) | (
+        meta["k_cols"] << offs["dim_k_k_cols"]
+    )
+    ctrl_start = (1 << offs["ctrl_enable"]) | (1 << offs["ctrl_start"])
+
+    await _avmm_lw_write(dut, addrs["cfg"], cfg_word)
+    await _avmm_lw_write(dut, addrs["dim_k"], dim_word)
+    await _avmm_lw_write(dut, addrs["weight_addr"], meta["w_addr"])
+    await _avmm_lw_write(dut, addrs["scale_addr"], meta["s_addr"])
+    await _avmm_lw_write(dut, addrs["act_addr"], meta["a_addr"])
+    await _avmm_lw_write(dut, addrs["out_addr"], meta["o_addr"])
+    await _avmm_lw_write(dut, addrs["ctrl"], ctrl_start)
+
+    for _ in range(400):
+        await ClockCycles(dut.sys_clk, 250)
+        st = await _avmm_lw_read(dut, addrs["status"])
+        busy = (st >> offs["status_busy"]) & 0x1
+        done = (st >> offs["status_done"]) & 0x1
+        err = (st >> offs["status_error"]) & 0x1
+        assert err == 0, f"TernaryAccel status.error set (status=0x{st:x})"
+        if done == 1 and busy == 0:
+            break
+    else:
+        raise AssertionError("Timed out waiting for TernaryAccel over lwhps2fpga")
+
+    cycles = await _avmm_lw_read(dut, addrs["perf_cycles"])
+    beats = await _avmm_lw_read(dut, addrs["perf_bus_beats"])
+    assert (beats / float(cycles)) >= 0.70
+
+    # Verify results landed in upper physical half (word_offset=0x4000) AND lower canary is intact
+    out_word_base = 0x4000 + ((meta["o_addr"] - 0x40000000) >> 2)
+    got = []
+    for i in range(meta["n_rows"]):
+        dut.chk_addr.value = out_word_base + i
+        await RisingEdge(dut.sys_clk)
+        u32 = int(dut.chk_rdata.value)
+        got.append(np.int32(u32 if u32 < 0x80000000 else u32 - 0x100000000))
+    np.testing.assert_array_equal(np.array(got, dtype="<i4"), expected)
+
+    for canary_idx in (0, 1, 0x100, 0x2000, 0x3FFE, 0x3FFF):
+        dut.chk_addr.value = canary_idx
+        await RisingEdge(dut.sys_clk)
+        assert int(dut.chk_rdata.value) == 0xCAFEF00D
+
+
+def test_lwhps_csr_bridge_and_offset_avalon_guards_migen() -> None:
+    """Verify 7.3d offset DDR fencing, lwhps2fpga CSR bridge, err & timeout watchdog."""
+    with pytest.raises(ValueError, match="base_word_offset"):
+        WishboneBurstToAvalonMM(address_bits=8, base_word_offset=256, instantiate_hps_macro=False)
+    with pytest.raises(ValueError, match="power of two"):
+        WishboneBurstToAvalonMM(
+            address_bits=8, base_word_offset=64, window_words=48, instantiate_hps_macro=False
+        )
+    with pytest.raises(ValueError, match="exceeds"):
+        WishboneBurstToAvalonMM(
+            address_bits=8, base_word_offset=192, window_words=128, instantiate_hps_macro=False
+        )
+
+    with pytest.raises(ValueError, match="address_bits"):
+        AvalonMMSlaveToWishboneMaster(address_bits=0)
+    with pytest.raises(ValueError, match="4-byte aligned"):
+        AvalonMMSlaveToWishboneMaster(soc_base_addr=0x3)
+    with pytest.raises(ValueError, match="timeout_cycles"):
+        AvalonMMSlaveToWishboneMaster(timeout_cycles=2)
+
+    # Verify WishboneBurstToAvalonMM maps local window [0, 64) -> physical [64, 128)
+    off_dut = WishboneBurstToAvalonMM(
+        address_bits=7,
+        base_word_offset=64,
+        window_words=64,
+        burst_words=4,
+        max_inflight_words=8,
+        fifo_depth=16,
+        instantiate_hps_macro=False,
+    )
+
+    def _off_tb():
+        yield off_dut.bus.adr.eq(0x10000000 + 3)
+        yield off_dut.bus.we.eq(1)
+        yield off_dut.bus.sel.eq(0xF)
+        yield off_dut.bus.dat_w.eq(0xABCD0123)
+        yield off_dut.bus.cyc.eq(1)
+        yield off_dut.bus.stb.eq(1)
+        yield
+        yield
+        assert (yield off_dut.av_addr) == 64 + 3
+        for _ in range(4):
+            yield
+            if (yield off_dut.bus.ack):
+                break
+        yield off_dut.bus.cyc.eq(0)
+        yield off_dut.bus.stb.eq(0)
+        yield off_dut.bus.we.eq(0)
+        yield
+
+    run_migen_sim(off_dut, _off_tb)
+
+    # Verify AvalonMMSlaveToWishboneMaster write, read, wb.err, and timeout watchdog
+    lw = AvalonMMSlaveToWishboneMaster(address_bits=12, soc_base_addr=0x0000_1000, timeout_cycles=6)
+
+    def _lw_tb():
+        # 1) Write acked on Wishbone
+        yield lw.av_addr.eq(5)
+        yield lw.av_wdata.eq(0x55AA1234)
+        yield lw.av_byteenable.eq(0xF)
+        yield lw.av_write.eq(1)
+        assert (yield lw.av_waitreq) == 0
+        yield  # command accepted
+        yield lw.av_write.eq(0)
+        yield
+        assert (yield lw.av_waitreq) == 1
+        assert (yield lw.wb.cyc) == 1 and (yield lw.wb.we) == 1
+        assert (yield lw.wb.adr) == (0x1000 >> 2) + 5
+        yield lw.wb.ack.eq(1)
+        yield
+        yield lw.wb.ack.eq(0)
+        yield
+        assert (yield lw.av_waitreq) == 0
+
+        # 2) Read acked on Wishbone -> 1-cycle av_rvalid pulse
+        yield lw.av_addr.eq(9)
+        yield lw.av_read.eq(1)
+        yield
+        yield lw.av_read.eq(0)
+        yield
+        yield lw.wb.dat_r.eq(0xCAFE1958)
+        yield lw.wb.ack.eq(1)
+        got_rv = False
+        for _ in range(4):
+            yield
+            if (yield lw.av_rvalid) == 1:
+                assert (yield lw.av_rdata) == 0xCAFE1958
+                got_rv = True
+                break
+        assert got_rv
+        yield lw.wb.ack.eq(0)
+        yield
+        assert (yield lw.av_rvalid) == 0
+
+        # 3) Unmapped read hitting timeout watchdog -> returns 0xDEADBEEF without hanging
+        yield lw.av_addr.eq(0x7FF)
+        yield lw.av_read.eq(1)
+        yield
+        yield lw.av_read.eq(0)
+        got_timeout = False
+        for _ in range(12):
+            yield
+            if (yield lw.av_rvalid) == 1:
+                assert (yield lw.av_rdata) == 0xDEADBEEF
+                got_timeout = True
+                break
+        assert got_timeout and (yield lw.av_waitreq) == 0
+
+    run_migen_sim(lw, _lw_tb)
+
+
+@pytest.mark.slow
+def test_de10nano_lwhps2fpga_and_offset_ddr_verilator() -> None:
+    """Prove lwhps2fpga CSR control + physical DDR offset fencing in Verilator."""
+    upper_words, _, _ = _build_gemv_fixture()
+    assert len(upper_words) == 0x4000
+    full_mem = [0xCAFEF00D] * 0x4000 + upper_words
+    soc = _DE10NanoOffsetBenchSoC(full_mem_init=full_mem, word_offset=0x4000, window_words=0x4000)
+    ios = {
+        soc.cd_sys.clk,
+        soc.cd_sys.rst,
+        soc.lw_addr,
+        soc.lw_wdata,
+        soc.lw_rdata,
+        soc.lw_be,
+        soc.lw_read,
+        soc.lw_write,
+        soc.lw_rvalid,
+        soc.lw_waitreq,
+        soc.chk_addr,
+        soc.chk_rdata,
+    }
+    run_cocotb_verilator(
+        soc,
+        ios=ios,
+        test_module="tests.unit.test_dram_bridges_7_3c",
+        toplevel="top_de10_lwhps_offset",
+        testcase="_cocotb_run_lwhps_offset_soc",
+    )

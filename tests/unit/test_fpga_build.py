@@ -282,3 +282,41 @@ def test_fpga_build_mocked_flows_guards_and_cli(
             max_k=32,
             max_rows=16,
         )
+
+
+def test_de10nano_soc_bridge_modes_and_ddr_window(tmp_path: Path) -> None:
+    """Verify SetunDE10NanoSoC 0x2000_0000 offset, lwhps2fpga, uartbone & conduit modes."""
+    with pytest.raises(ValueError, match="At least one host CSR bridge"):
+        SetunDE10NanoSoC(with_lwhps2fpga=False, with_uartbone=False)
+
+    soc_uart = SetunDE10NanoSoC(
+        accel_rows=1,
+        accel_lanes=16,
+        accel_group_size=16,
+        accel_max_k=32,
+        with_lwhps2fpga=False,
+        with_uartbone=True,
+    )
+    assert soc_uart.hps_ddr.base_word_offset == 0x0800_0000
+    assert soc_uart.hps_ddr.window_words == 0x0800_0000
+
+    soc_conduit = SetunDE10NanoSoC(
+        accel_rows=1,
+        accel_lanes=16,
+        accel_group_size=16,
+        accel_max_k=32,
+        with_lwhps2fpga=True,
+        with_uartbone=True,
+        expose_hps_ios=True,
+    )
+    out = tmp_path / "de10_conduit"
+    Builder(
+        soc_conduit,
+        output_dir=str(out),
+        csr_json=str(out / "csr.json"),
+        compile_software=False,
+        compile_gateware=False,
+    ).build(run=False)
+    v_txt = next((out / "gateware").glob("*.v")).read_text("utf-8")
+    assert "hps_bridges_f2sdram_address" in v_txt
+    assert "hps_bridges_lwhps_address" in v_txt

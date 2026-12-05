@@ -47,6 +47,22 @@ def _write_cyclonev_yosys_shims(gw: Path, soc: SetunDE10NanoSoC) -> Path:
         "  input clk, read, write, input [29:0] address,\n"
         "  input [7:0] burstcount, input [3:0] byteenable,\n"
         "  input [31:0] writedata, output [31:0] readdata, output readdatavalid, waitrequest\n"
+        "); endmodule\n"
+        "(* blackbox *) module setun_cyclonev_hps(\n"
+        "  input clk_clk, reset_reset_n,\n"
+        "  input [27:0] f2h_sdram0_data_address,\n"
+        "  input [7:0] f2h_sdram0_data_burstcount,\n"
+        "  input [3:0] f2h_sdram0_data_byteenable,\n"
+        "  input f2h_sdram0_data_read, f2h_sdram0_data_write,\n"
+        "  input [31:0] f2h_sdram0_data_writedata,\n"
+        "  output [31:0] f2h_sdram0_data_readdata,\n"
+        "  output f2h_sdram0_data_readdatavalid, f2h_sdram0_data_waitrequest,\n"
+        "  output [15:0] h2f_lw_avmm_address,\n"
+        "  output [3:0] h2f_lw_avmm_byteenable,\n"
+        "  output h2f_lw_avmm_read, h2f_lw_avmm_write,\n"
+        "  output [31:0] h2f_lw_avmm_writedata,\n"
+        "  input [31:0] h2f_lw_avmm_readdata,\n"
+        "  input h2f_lw_avmm_readdatavalid, h2f_lw_avmm_waitrequest\n"
         "); endmodule\n",
         "utf-8",
     )
