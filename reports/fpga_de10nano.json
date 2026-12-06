@@ -1,10 +1,10 @@
 {
-  "aluts": 18686,
+  "aluts": 19712,
   "board": "de10nano",
   "device": "5CSEBA6U23I7",
   "dsps": 0,
-  "ffs": 6748,
-  "m10k": 47,
+  "ffs": 7074,
+  "m10k": 55,
   "nodsp": true,
   "sys_target_mhz": 100.0
 }

@@ -616,6 +616,9 @@ def build_board(
                 "synth.log",
                 "-p",
                 f"read_verilog {_write_cyclonev_yosys_shims(gw, soc).name} {v_file.name}; "
+                f"hierarchy -top {top}; "
+                "setattr -set keep 1 t:setun_cyclonev_hps t:ALTPLL "
+                "t:cyclonev_hps_interface_fpga2sdram; "
                 f"synth_intel_alm -family cyclonev{nodsp_flag} -top {top}; "
                 "tee -q -o stat.json stat -json",
             ],

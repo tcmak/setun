@@ -239,7 +239,7 @@ class SetunDE10NanoSoC(SoCCore):
                 i_h2f_lw_avmm_waitrequest=lw_waitreq,
             )
 
-        attach_ternary_accel(
+        accel = attach_ternary_accel(
             self,
             rows=accel_rows,
             lanes=accel_lanes,
@@ -248,3 +248,5 @@ class SetunDE10NanoSoC(SoCCore):
             max_k=accel_max_k,
             max_rows=accel_max_rows,
         )
+        user_led = platform.request("user_led", 0)
+        self.comb += user_led.eq((~ResetSignal("sys")) ^ accel.status.fields.busy)
