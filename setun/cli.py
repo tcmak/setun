@@ -16,6 +16,7 @@ from setun.runtime.bench import (
     run_benchmark,
 )
 from setun.runtime.driver import add_backend_argument
+from setun.runtime.edge_abi import export_m1_edge_bundle
 from setun.runtime.m0_runner import open_m0_backend, run_m0_greedy
 from setun.runtime.schedule import load_m1_schedule, save_m1_schedule
 from setun.runtime.session import open_m1_session
@@ -279,6 +280,47 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Write Markdown benchmark report to path",
+    )
+
+    edge_p = subparsers.add_parser(
+        "export-edge",
+        help="Export zero-parse mmap .sched.bin + .weights.bin + setun_abi.h bundle (8.1c)",
+    )
+    edge_p.add_argument("model", type=Path, help="Path to M1 .ttape checkpoint")
+    edge_p.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Output directory for .sched.bin, .weights.bin, and setun_abi.h",
+    )
+    edge_p.add_argument(
+        "--tokenizer",
+        type=Path,
+        default=None,
+        help="Optional HF tokenizer.json to pack BPE/Unigram tables into .weights.bin",
+    )
+    edge_p.add_argument(
+        "--ddr-manifest",
+        type=Path,
+        default=None,
+        help="Optional pre-generated .ddr.json arena manifest",
+    )
+    edge_p.add_argument(
+        "--base-addr",
+        type=lambda x: int(x, 0),
+        default=0x4000_0000,
+        help="SoC DDR base address when building arena layout (default: 0x40000000)",
+    )
+    edge_p.add_argument(
+        "--hw-max-rows",
+        type=int,
+        default=None,
+        help="Optional row-chunk ceiling per tile descriptor",
+    )
+    edge_p.add_argument(
+        "--include-ddr-bin",
+        action="store_true",
+        help="Also emit <stem>.ddr.bin + <stem>.ddr.json ternary arena image in --out-dir",
     )
 
     return parser
@@ -565,6 +607,27 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export_edge(args: argparse.Namespace) -> int:
+    rep = export_m1_edge_bundle(
+        args.model,
+        args.out_dir,
+        tokenizer_path=args.tokenizer,
+        ddr_manifest=args.ddr_manifest,
+        base_addr=args.base_addr,
+        hw_max_rows=args.hw_max_rows,
+        include_ddr_bin=args.include_ddr_bin,
+    )
+    print(
+        f"[setun export-edge] sched={rep.sched_bin_path} weights={rep.weights_bin_path} "
+        f"header={rep.abi_header_path} projs={rep.n_projections} tiles={rep.n_tiles} "
+        f"tensors={rep.n_tensors} vocab={rep.vocab_size} "
+        f"arena_fnv1a64=0x{rep.arena_fnv1a_64:016x} "
+        f"sched_fnv1a64=0x{rep.schedule_fnv1a_64:016x}",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -576,6 +639,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_load_weights(args)
     if args.command == "bench":
         return _cmd_bench(args)
+    if args.command == "export-edge":
+        return _cmd_export_edge(args)
     parser.print_help()
     return 0
 

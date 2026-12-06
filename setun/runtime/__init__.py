@@ -57,6 +57,10 @@ __all__ = [
     "format_benchmark_json",
     "format_benchmark_markdown",
     "run_benchmark",
+    "EdgeExportReport",
+    "MmapScheduleView",
+    "export_m1_edge_bundle",
+    "verify_and_inspect_edge_bundle",
 ]
 
 from setun.runtime.bench import (
@@ -64,6 +68,12 @@ from setun.runtime.bench import (
     format_benchmark_json,
     format_benchmark_markdown,
     run_benchmark,
+)
+from setun.runtime.edge_abi import (
+    EdgeExportReport,
+    MmapScheduleView,
+    export_m1_edge_bundle,
+    verify_and_inspect_edge_bundle,
 )
 from setun.runtime.m0_runner import (
     HybridDecodeSummary,
