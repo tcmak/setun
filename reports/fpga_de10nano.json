@@ -1,10 +1,16 @@
 {
-  "aluts": 19712,
+  "alms": 9304,
   "board": "de10nano",
   "device": "5CSEBA6U23I7",
   "dsps": 0,
-  "ffs": 7074,
-  "m10k": 55,
+  "ffs": 10938,
+  "m10k": 54,
   "nodsp": true,
-  "sys_target_mhz": 100.0
+  "rbf_sha256": "0570b8d755945ae282fbdc32f350636dff219500eab1d8b9c4246b9953e876f3",
+  "seed": 1,
+  "sof_sha256": "d0c8d59cc9057cd0f6be4d74620eeb8f73d6472ad9ddadfacdc4875171a39f85",
+  "sys_fmax_mhz": 105.64,
+  "sys_target_mhz": 100.0,
+  "sys_wns_ns": 0.534,
+  "toolchain": "quartus"
 }

@@ -152,14 +152,19 @@ class TernaryTile(Module):
 
         s0_valid = Signal(name="s0_valid")
         s0_last = Signal(name="s0_last")
-        s0_trits = Signal(rows * self.row_trit_bits, name="s0_trits")
-        s0_scales = Signal(rows * 16, name="s0_scales")
+        s0_trits = Signal(rows * self.row_trit_bits, name="s0_trits", reset_less=True)
+        s0_scales = Signal(rows * 16, name="s0_scales", reset_less=True)
 
         s1_valid = Signal(name="s1_valid")
         s1_last = Signal(name="s1_last")
-        s1_acts = Signal(self.act_slice_bits, name="s1_acts")
-        s1_trits = Signal(rows * self.row_trit_bits, name="s1_trits")
-        s1_scales = Signal(rows * 16, name="s1_scales")
+        s1_acts_rows = [
+            Signal(self.act_slice_bits, name=f"s1_acts_r{r}", reset_less=True) for r in range(rows)
+        ]
+        for _s1_act_sig in s1_acts_rows:
+            _s1_act_sig.attr.add("keep")
+            _s1_act_sig.attr.add("preserve")
+        s1_trits = Signal(rows * self.row_trit_bits, name="s1_trits", reset_less=True)
+        s1_scales = Signal(rows * 16, name="s1_scales", reset_less=True)
 
         # Exact row_latency-stage shift register tracking in-flight stripe completions
         in_stripe_base = Signal(16, name="in_stripe_base")
@@ -178,6 +183,18 @@ class TernaryTile(Module):
         shadow_ptr = Signal(max=max(rows, 2), name="shadow_ptr")
         shadow_limit = Signal(max=rows + 1, name="shadow_limit")
         shadow_regs = Array([Signal((acc_bits, True), name=f"shadow_reg_{r}") for r in range(rows)])
+        skid_active = Signal(name="skid_active")
+        skid_base = Signal(16, name="skid_base")
+        skid_tok = Signal(4, name="skid_tok")
+        skid_limit = Signal(max=rows + 1, name="skid_limit")
+        skid_regs = [
+            Signal((acc_bits, True), name=f"skid_reg_{r}", reset_less=True) for r in range(rows)
+        ]
+        open_stripes = Signal(3, name="open_stripes")
+        open_stripes_next = Signal(3, name="open_stripes_next")
+        can_load_shadow = Signal(name="can_load_shadow")
+        commit_push = Signal(name="commit_push")
+        commit_drop = Signal(name="commit_drop")
 
         sum_w = acc_bits + 1
         o1_valid = Signal(name="o1_valid")
@@ -212,8 +229,9 @@ class TernaryTile(Module):
             o1_ready.eq((~o1_valid) | o2_ready),
             shadow_pop.eq(shadow_active & o1_ready),
             draining_last_shadow.eq(shadow_pop & ((shadow_ptr + 1) >= shadow_limit)),
+            can_load_shadow.eq((~shadow_active) | draining_last_shadow),
             can_accept_stripe_end.eq(
-                (~any_commit_inflight) & ((~shadow_active) | draining_last_shadow)
+                (open_stripes < 2) if rows > 1 else ((~any_commit_inflight) & can_load_shadow)
             ),
             accept_stripes.eq((self.num_rows != 0) & (in_stripe_base < self.num_rows)),
             If(~accept_stripes, self.sink.ready.eq(0))
@@ -229,7 +247,7 @@ class TernaryTile(Module):
             s_hi = (r + 1) * 16
             self.comb += [
                 eng.trits_packed.eq(s1_trits[t_lo:t_hi]),
-                eng.acts_packed.eq(s1_acts),
+                eng.acts_packed.eq(s1_acts_rows[r]),
                 eng.scale_u16.eq(s1_scales[s_lo:s_hi]),
                 eng.in_valid.eq(s1_valid),
                 eng.row_last.eq(s1_last),
@@ -281,7 +299,19 @@ class TernaryTile(Module):
         ]
 
         row0_out_valid = row_engines[0].out_valid
+        self.comb += [
+            commit_push.eq(row0_out_valid & (commit_valid_cnt != 0)),
+            commit_drop.eq(row0_out_valid & (commit_valid_cnt == 0)),
+            open_stripes_next.eq(
+                open_stripes
+                + Mux(sink_fire & self.sink.last, 1, 0)
+                - Mux(draining_last_shadow, 1, 0)
+                - Mux(commit_drop, 1, 0)
+            ),
+        ]
         latch_shadow_stmts = [shadow_regs[r].eq(row_engines[r].result) for r in range(rows)]
+        latch_skid_stmts = [skid_regs[r].eq(row_engines[r].result) for r in range(rows)]
+        shift_skid_to_shadow_stmts = [shadow_regs[r].eq(skid_regs[r]) for r in range(rows)]
         commit_shift_stmts = []
         for k in range(1, self.row_latency):
             commit_shift_stmts.extend(
@@ -307,6 +337,11 @@ class TernaryTile(Module):
                 *[cb.eq(0) for cb in commit_b],
                 *[ct.eq(0) for ct in commit_t],
                 shadow_active.eq(0),
+                skid_active.eq(0),
+                skid_base.eq(0),
+                skid_tok.eq(0),
+                skid_limit.eq(0),
+                open_stripes.eq(0),
                 shadow_base.eq(0),
                 shadow_tok.eq(0),
                 shadow_ptr.eq(0),
@@ -325,7 +360,7 @@ class TernaryTile(Module):
                 ),
                 s1_valid.eq(s0_valid),
                 s1_last.eq(s0_last),
-                s1_acts.eq(act_rd_port.dat_r),
+                *[s1_act_r.eq(act_rd_port.dat_r) for s1_act_r in s1_acts_rows],
                 s1_trits.eq(s0_trits),
                 s1_scales.eq(s0_scales),
                 commit_v[0].eq(sink_fire & self.sink.last),
@@ -376,21 +411,68 @@ class TernaryTile(Module):
                         o1_last.eq(cur_is_last),
                     ),
                 ),
-                If(
-                    row0_out_valid & (commit_valid_cnt != 0),
-                    *latch_shadow_stmts,
-                    shadow_base.eq(commit_base_out),
-                    shadow_tok.eq(commit_tok_out),
-                    shadow_ptr.eq(0),
-                    shadow_limit.eq(commit_valid_cnt),
-                    shadow_active.eq(1),
-                ).Elif(
-                    shadow_pop,
-                    If(
-                        (shadow_ptr + 1) >= shadow_limit,
-                        shadow_active.eq(0),
-                        shadow_ptr.eq(0),
-                    ).Else(shadow_ptr.eq(shadow_ptr + 1)),
+                open_stripes.eq(open_stripes_next),
+                *(
+                    [
+                        If(
+                            skid_active,
+                            If(
+                                draining_last_shadow,
+                                *shift_skid_to_shadow_stmts,
+                                shadow_base.eq(skid_base),
+                                shadow_tok.eq(skid_tok),
+                                shadow_ptr.eq(0),
+                                shadow_limit.eq(skid_limit),
+                                shadow_active.eq(1),
+                                skid_active.eq(0),
+                            ).Elif(shadow_pop, shadow_ptr.eq(shadow_ptr + 1)),
+                        )
+                        .Elif(
+                            commit_push & can_load_shadow,
+                            *latch_shadow_stmts,
+                            shadow_base.eq(commit_base_out),
+                            shadow_tok.eq(commit_tok_out),
+                            shadow_ptr.eq(0),
+                            shadow_limit.eq(commit_valid_cnt),
+                            shadow_active.eq(1),
+                        )
+                        .Elif(
+                            commit_push & (~can_load_shadow),
+                            *latch_skid_stmts,
+                            skid_base.eq(commit_base_out),
+                            skid_tok.eq(commit_tok_out),
+                            skid_limit.eq(commit_valid_cnt),
+                            skid_active.eq(1),
+                            If(shadow_pop, shadow_ptr.eq(shadow_ptr + 1)),
+                        )
+                        .Elif(
+                            shadow_pop,
+                            If(
+                                draining_last_shadow,
+                                shadow_active.eq(0),
+                                shadow_ptr.eq(0),
+                            ).Else(shadow_ptr.eq(shadow_ptr + 1)),
+                        )
+                    ]
+                    if rows > 1
+                    else [
+                        If(
+                            commit_push,
+                            *latch_shadow_stmts,
+                            shadow_base.eq(commit_base_out),
+                            shadow_tok.eq(commit_tok_out),
+                            shadow_ptr.eq(0),
+                            shadow_limit.eq(commit_valid_cnt),
+                            shadow_active.eq(1),
+                        ).Elif(
+                            shadow_pop,
+                            If(
+                                draining_last_shadow,
+                                shadow_active.eq(0),
+                                shadow_ptr.eq(0),
+                            ).Else(shadow_ptr.eq(shadow_ptr + 1)),
+                        )
+                    ]
                 ),
             )
         ]

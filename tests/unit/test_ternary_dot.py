@@ -139,7 +139,7 @@ def test_ternary_dot_parameter_sweep(lanes: int, act_bits: int, depth: int) -> N
 
 @pytest.mark.slow
 @pytest.mark.parametrize("lanes", [16, 64])
-@pytest.mark.parametrize("pipeline_depth", [0, 1, 2])
+@pytest.mark.parametrize("pipeline_depth", [0, 1, 2, 3])
 def test_ternary_dot_mid_row_in_valid_bubbles(lanes: int, pipeline_depth: int) -> None:
     """Task C1.1a: Random 1-cycle/multi-cycle in_valid bubbles and back-to-back bursts vs ops.py."""
     dut = TernaryDot(lanes=lanes, act_bits=8, pipeline_depth=pipeline_depth)
@@ -253,7 +253,7 @@ def test_ternary_dot_constructor_guards_and_registered_alias() -> None:
     with pytest.raises(ValueError, match="act_bits"):
         TernaryDot(lanes=16, act_bits=4)
     with pytest.raises(ValueError, match="pipeline_depth"):
-        TernaryDot(lanes=16, act_bits=8, pipeline_depth=3)
+        TernaryDot(lanes=16, act_bits=8, pipeline_depth=4)
 
     d_reg = TernaryDot(lanes=16, act_bits=8, registered=True)
     assert d_reg.pipeline_depth == 1 and d_reg.latency == 1

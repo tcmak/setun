@@ -8,6 +8,8 @@ import json
 import re
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 from litex.soc.integration.builder import Builder
@@ -97,7 +99,7 @@ def _write_de10nano_quartus_collateral(
         "set_instance_parameter_value hps_0 {F2S_Width} {0}\n"
         "set_instance_parameter_value hps_0 {S2F_Width} {0}\n"
         "set_instance_parameter_value hps_0 {LWH2F_Enable} {true}\n"
-        "set_instance_parameter_value hps_0 {F2SDRAM_Type} {Avalon-MM Bidirectional}\n"
+        "set_instance_parameter_value hps_0 {F2SDRAM_Type} {{Avalon-MM Bidirectional}}\n"
         "set_instance_parameter_value hps_0 {F2SDRAM_Width} {32}\n"
         "set_instance_parameter_value hps_0 {MEM_VENDOR} {Micron}\n"
         "set_instance_parameter_value hps_0 {MEM_FORMAT} {DISCRETE}\n"
@@ -111,7 +113,7 @@ def _write_de10nano_quartus_collateral(
         "add_instance lw_bridge altera_avalon_mm_bridge\n"
         "set_instance_parameter_value lw_bridge {DATA_WIDTH} {32}\n"
         "set_instance_parameter_value lw_bridge {SYMBOL_WIDTH} {8}\n"
-        "set_instance_parameter_value lw_bridge {ADDRESS_WIDTH} {18}\n"
+        "set_instance_parameter_value lw_bridge {ADDRESS_WIDTH} {16}\n"
         "set_instance_parameter_value lw_bridge {ADDRESS_UNITS} {WORDS}\n"
         "set_instance_parameter_value lw_bridge {MAX_BURST_SIZE} {1}\n"
         "set_instance_parameter_value lw_bridge {MAX_PENDING_RESPONSES} {1}\n"
@@ -130,6 +132,8 @@ def _write_de10nano_quartus_collateral(
         "set_interface_property memory EXPORT_OF hps_0.memory\n"
         "add_interface f2h_sdram0_data avalon slave\n"
         "set_interface_property f2h_sdram0_data EXPORT_OF hps_0.f2h_sdram0_data\n"
+        "add_interface h2f_reset reset source\n"
+        "set_interface_property h2f_reset EXPORT_OF hps_0.h2f_reset\n"
         "add_interface h2f_lw_avmm avalon master\n"
         "set_interface_property h2f_lw_avmm EXPORT_OF lw_bridge.m0\n"
         "save_system {setun_cyclonev_hps.qsys}\n",
@@ -232,7 +236,10 @@ def _write_de10nano_quartus_collateral(
         "    .h2f_lw_avmm_writedata(lw_wdata),\n"
         "    .h2f_lw_avmm_readdata(lw_rdata),\n"
         "    .h2f_lw_avmm_readdatavalid(lw_rvalid),\n"
-        "    .h2f_lw_avmm_waitrequest(lw_waitreq)\n"
+        "    .h2f_lw_avmm_waitrequest(lw_waitreq),\n"
+        "    .h2f_lw_avmm_burstcount(),\n"
+        "    .h2f_lw_avmm_debugaccess(),\n"
+        "    .h2f_reset_reset_n()\n"
         "  );\n"
         "endmodule\n",
         "utf-8",
@@ -240,7 +247,12 @@ def _write_de10nano_quartus_collateral(
 
     sdc = gw / f"{proj}.sdc"
     sdc.write_text(
-        "create_clock -name clk50 -period 20.000 [get_ports {clk50}]\n"
+        "if { [info exists ::quartus(nameofexecutable)] && "
+        '![string equal "quartus_sta" $::quartus(nameofexecutable)] } {\n'
+        "    create_clock -name clk50 -period 19.400 [get_ports {clk50}]\n"
+        "} else {\n"
+        "    create_clock -name clk50 -period 20.000 [get_ports {clk50}]\n"
+        "}\n"
         "derive_pll_clocks\n"
         "derive_clock_uncertainty\n"
         "set_false_path -from [get_ports {rst_n}]\n",
@@ -261,12 +273,28 @@ def _write_de10nano_quartus_collateral(
         if with_uartbone
         else ""
     )
+    (gw / f"{proj}.qpf").write_text(f'PROJECT_REVISION = "{proj}"\n', "utf-8")
     qsf = gw / f"{proj}.qsf"
     qsf.write_text(
         'set_global_assignment -name FAMILY "Cyclone V"\n'
         "set_global_assignment -name DEVICE 5CSEBA6U23I7\n"
         f"set_global_assignment -name TOP_LEVEL_ENTITY {proj}\n"
         "set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files\n"
+        "set_global_assignment -name NUM_PARALLEL_PROCESSORS ALL\n"
+        'set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"\n'
+        'set_global_assignment -name FITTER_EFFORT "STANDARD FIT"\n'
+        "set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON\n"
+        "set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION ON\n"
+        "set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING ON\n"
+        "set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM\n"
+        "set_global_assignment -name OPTIMIZE_MULTI_CORNER_TIMING ON\n"
+        "set_global_assignment -name SYNTH_TIMING_DRIVEN_SYNTHESIS ON\n"
+        "set_global_assignment -name ROUTER_CLOCKING_TOPOLOGY_ANALYSIS ON\n"
+        "set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 4.0\n"
+        "set_global_assignment -name PHYSICAL_SYNTHESIS_EFFORT EXTRA\n"
+        "set_global_assignment -name ADV_NETLIST_OPT_SYNTH_WYSIWYG_REMAP ON\n"
+        "set_global_assignment -name ROUTER_LCELL_INSERTION_AND_LOGIC_DUPLICATION ON\n"
+        "set_global_assignment -name FINAL_PLACEMENT_OPTIMIZATION ALWAYS\n"
         f"set_global_assignment -name SEED {int(seed)}\n"
         f"{dsp_qsf}"
         "set_global_assignment -name QIP_FILE "
@@ -439,22 +467,38 @@ def compute_de10nano_quartus_report(
     if nodsp and dsps != 0:
         raise RuntimeError(f"[fpga_build] Quartus Cyclone V 0-DSP invariant violated: {dsps} DSPs.")
 
-    fmax_matches = [
-        float(m.group(1)) for m in re.finditer(r";\s*([0-9]+(?:\.[0-9]+)?)\s*MHz\s*;", sta_rpt)
-    ]
-    if not fmax_matches:
-        raise RuntimeError("[fpga_build] Could not parse Fmax from Quartus STA report.")
-    sys_fmax = min(fmax_matches)
-
-    slack_matches = [
-        float(m.group(1))
-        for m in re.finditer(r"Slack\s*[:;]\s*([+-]?[0-9]+(?:\.[0-9]+)?)", sta_rpt, re.IGNORECASE)
-    ]
-    sys_wns = (
-        min(slack_matches)
-        if slack_matches
-        else round((1000.0 / target_mhz) - (1000.0 / sys_fmax), 3)
+    row_pat = re.compile(
+        r";\s*([0-9]+(?:\.[0-9]+)?)\s*MHz\s*;\s*"
+        r"([0-9]+(?:\.[0-9]+)?)\s*MHz\s*;\s*([^;\n]+?)\s*;"
     )
+    fmax_rows = [
+        (min(float(m.group(1)), float(m.group(2))), m.group(3)) for m in row_pat.finditer(sta_rpt)
+    ]
+    if not fmax_rows:
+        raise RuntimeError("[fpga_build] Could not parse Fmax from Quartus .sta.rpt.")
+    sys_rows = [
+        f for f, clk in fmax_rows if any(k in clk for k in ("divclk", "crg_pll", "sys_clk"))
+    ]
+    sys_fmax = min(sys_rows) if sys_rows else min(f for f, _ in fmax_rows)
+
+    setup_vals: list[float] = []
+    for sec in re.finditer(r";[^\n]*Setup Summary[^\n]*;\n(?:\+[-+]+\+\n|;[^\n]*\n)+", sta_rpt):
+        for r in re.finditer(
+            r";\s*([^;\n]+?)\s*;\s*(-?[0-9]+(?:\.[0-9]+)?)\s*;\s*"
+            r"(-?[0-9]+(?:\.[0-9]+)?)\s*;",
+            sec.group(0),
+        ):
+            if any(k in r.group(1) for k in ("divclk", "crg_pll", "sys_clk", "cd_sys")):
+                setup_vals.append(float(r.group(2)))
+    slack_matches = [
+        float(m.group(1)) for m in re.finditer(r"Slack\s*:\s*(-?[0-9]+(?:\.[0-9]+)?)", sta_rpt)
+    ]
+    if setup_vals:
+        sys_wns = min(setup_vals)
+    elif slack_matches:
+        sys_wns = min(slack_matches)
+    else:
+        sys_wns = round((1000.0 / target_mhz) - (1000.0 / sys_fmax), 3)
     if strict_timing and sys_wns < 0.0:
         raise TimingClosureError(
             f"[fpga_build] DE10-Nano STA failed: {sys_fmax:.2f} MHz < {target_mhz:.2f} MHz "
@@ -670,27 +714,43 @@ def build_board(
             with_uartbone=with_uartbone,
         )
 
-        subprocess.run([qsys_script_bin, "--script=create_setun_hps.tcl"], cwd=gw, check=True)
-        subprocess.run(
-            [qsys_gen_bin, "setun_cyclonev_hps.qsys", "--synthesis=VERILOG"], cwd=gw, check=True
-        )
-        subprocess.run([q_map_bin, proj], cwd=gw, check=True)
+        q_log = gw.parent / "quartus_build.log"
+        q_log.write_text("", "utf-8")
+        print(f"[fpga_build] Logging Qsys/Quartus output to {q_log}", file=sys.stderr, flush=True)
+
+        def _run_q(cmd: list[str]) -> None:
+            step = Path(cmd[0]).name
+            t0 = time.monotonic()
+            print(f"[fpga_build] Running {step} ...", end=" ", file=sys.stderr, flush=True)
+            with q_log.open("a", encoding="utf-8") as lf:
+                lf.write(f"\n=== {' '.join(cmd)} ===\n")
+                lf.flush()
+                try:
+                    subprocess.run(cmd, cwd=gw, check=True, stdout=lf, stderr=subprocess.STDOUT)
+                except subprocess.CalledProcessError:
+                    print("FAILED", file=sys.stderr, flush=True)
+                    tail = q_log.read_text("utf-8", errors="ignore").splitlines()[-40:]
+                    print("\n".join(tail), file=sys.stderr, flush=True)
+                    raise
+            print(f"done ({time.monotonic() - t0:.1f}s)", file=sys.stderr, flush=True)
+
+        _run_q([qsys_script_bin, f"--quartus-project={proj}", "--script=create_setun_hps.tcl"])
+        _run_q([qsys_gen_bin, "setun_cyclonev_hps.qsys", "--synthesis=VERILOG"])
+        _run_q([q_map_bin, proj])
 
         submod_dir = gw / "setun_cyclonev_hps" / "synthesis" / "submodules"
         if submod_dir.exists():
             for pin_tcl in sorted(submod_dir.glob("*pin_assignments.tcl")):
-                subprocess.run(
-                    [q_sta_bin, "-t", str(pin_tcl.relative_to(gw)), proj], cwd=gw, check=True
-                )
+                _run_q([q_sta_bin, "-t", str(pin_tcl.relative_to(gw)), proj])
 
-        subprocess.run([q_fit_bin, proj], cwd=gw, check=True)
-        subprocess.run([q_asm_bin, proj], cwd=gw, check=True)
-        subprocess.run([q_sta_bin, proj], cwd=gw, check=True)
+        _run_q([q_fit_bin, proj])
+        _run_q([q_asm_bin, proj])
+        _run_q([q_sta_bin, proj])
 
         out_files = gw / "output_files"
         sof_path = out_files / f"{proj}.sof"
         rbf_path = out_files / f"{proj}.rbf"
-        subprocess.run(
+        _run_q(
             [
                 q_cpf_bin,
                 "-c",
@@ -698,9 +758,7 @@ def build_board(
                 "bitstream_compression=on",
                 str(sof_path.relative_to(gw)),
                 str(rbf_path.relative_to(gw)),
-            ],
-            cwd=gw,
-            check=True,
+            ]
         )
         sof_sha = hashlib.sha256(sof_path.read_bytes()).hexdigest()
         rbf_sha = hashlib.sha256(rbf_path.read_bytes()).hexdigest()

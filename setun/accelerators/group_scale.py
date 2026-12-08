@@ -132,8 +132,8 @@ class GroupAccumulateScale(Module):
         # 4-stage II=1 pipeline for >= 100 MHz timing closure (Task 6.3)
         g1_valid = Signal(name="g1_valid")
         g1_last = Signal(name="g1_last")
-        g1_sum = Signal((self.group_bits, True), name="g1_sum")
-        g1_scale = Signal(16, name="g1_scale")
+        g1_sum = Signal((self.group_bits, True), name="g1_sum", reset_less=True)
+        g1_scale = Signal(16, name="g1_scale", reset_less=True)
 
         nib_w = self.group_bits + 4
         n_comb = [
@@ -144,7 +144,7 @@ class GroupAccumulateScale(Module):
         ]
         g2_valid = Signal(name="g2_valid")
         g2_last = Signal(name="g2_last")
-        g2_nibs = [Signal((nib_w, True), name=f"g2_n{k}") for k in range(4)]
+        g2_nibs = [Signal((nib_w, True), name=f"g2_n{k}", reset_less=True) for k in range(4)]
 
         sh_nibs: list[Signal] = []
         for k in range(4):
@@ -163,7 +163,7 @@ class GroupAccumulateScale(Module):
         p23 = Signal((self.prod_bits, True), name="g2_p23")
         g3_valid = Signal(name="g3_valid")
         g3_last = Signal(name="g3_last")
-        g3_scaled = Signal((self.prod_bits, True), name="g3_scaled")
+        g3_scaled = Signal((self.prod_bits, True), name="g3_scaled", reset_less=True)
         self.comb += [p01.eq(sh_nibs[0] + sh_nibs[1]), p23.eq(sh_nibs[2] + sh_nibs[3])]
 
         next_row_acc = Signal((acc_bits, True), name="next_row_acc")
@@ -224,7 +224,7 @@ class TernaryRow(Module):
         self.act_bits = act_bits
         self.pipelined = pipelined
 
-        dot_depth = 2 if pipelined else 0
+        dot_depth = 3 if pipelined else 0
         self.submodules.dot = TernaryDot(lanes=lanes, act_bits=act_bits, pipeline_depth=dot_depth)
         self.submodules.acc = GroupAccumulateScale(
             group_size=group_size,
@@ -250,22 +250,26 @@ class TernaryRow(Module):
                 self.acc.dot_in.eq(self.dot.result),
             ]
         else:
-            d1_scale = Signal(16, name="d1_scale")
-            d2_scale = Signal(16, name="d2_scale")
+            d1_scale = Signal(16, name="d1_scale", reset_less=True)
+            d2_scale = Signal(16, name="d2_scale", reset_less=True)
+            d3_scale = Signal(16, name="d3_scale", reset_less=True)
             d1_last = Signal(name="d1_last")
             d2_last = Signal(name="d2_last")
+            d3_last = Signal(name="d3_last")
             self.comb += [
                 self.dot.in_valid.eq(self.in_valid),
                 self.acc.dot_in.eq(self.dot.result),
                 self.acc.in_valid.eq(self.dot.out_valid),
-                self.acc.scale_u16.eq(d2_scale),
-                self.acc.row_last.eq(d2_last),
+                self.acc.scale_u16.eq(d3_scale),
+                self.acc.row_last.eq(d3_last),
             ]
             self.sync += [
                 d1_scale.eq(self.scale_u16),
                 d2_scale.eq(d1_scale),
+                d3_scale.eq(d2_scale),
                 d1_last.eq(self.row_last),
                 d2_last.eq(d1_last),
+                d3_last.eq(d2_last),
             ]
 
         self.ios = {

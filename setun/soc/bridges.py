@@ -426,9 +426,29 @@ class WishboneBurstToLiteDRAM(Module):
         pf_cmd_acc = Signal()
         pf_rv_dec = Signal()
         inflight_next = Signal(len(inflight_cmds))
+        reserved_slots = Signal(max=fifo_depth + 4)
+        fifo_pop = Signal()
+        flushing_drop = Signal()
+        reserved_next = Signal(len(reserved_slots))
+        br_cmd_valid = Signal()
+        br_cmd_ready = Signal()
+        br_cmd_we = Signal()
+        br_cmd_addr = Signal(naddr_bits)
+        br_cmd_last = Signal()
+        br_wdata_can_send = Signal()
+        cmd_up_fire = Signal()
+        cmd_ds_fire = Signal()
+        cmd_pipe_v = Signal()
+        cmd_pipe_we = Signal(reset_less=True)
+        cmd_pipe_addr = Signal(naddr_bits, reset_less=True)
+        cmd_pipe_last = Signal(reset_less=True)
+        cmd_skid_v = Signal()
+        cmd_skid_we = Signal(reset_less=True)
+        cmd_skid_addr = Signal(naddr_bits, reset_less=True)
+        cmd_skid_last = Signal(reset_less=True)
 
         self.comb += [
-            room_ok.eq((raw_fifo.level + inflight_cmds) < max_inflight_cmds),
+            room_ok.eq(reserved_slots < max_inflight_cmds),
             want_cmd.eq(
                 prefetch_active & wb.cyc & wb.stb & (~wb.we) & (wb.cti == _CTI_BURST_INC) & room_ok
             ),
@@ -439,22 +459,75 @@ class WishboneBurstToLiteDRAM(Module):
             raw_fifo.din.eq(port.rdata.data),
             raw_fifo.we.eq((prefetch_active | warm) & port.rdata.valid),
             raw_fifo.re.eq(Mux(flushing, raw_fifo.readable, pf_beat_fire & last_subword)),
-            port.cmd.valid.eq(Mux(prefetch_active, want_cmd, c_state == 1)),
-            port.cmd.we.eq(Mux(prefetch_active, 0, lat_we)),
-            port.cmd.addr.eq(Mux(prefetch_active, issue_naddr, lat_naddr)),
-            port.wdata.valid.eq(c_state == 2),
+            br_cmd_valid.eq(Mux(prefetch_active, want_cmd, c_state == 1)),
+            br_cmd_we.eq(Mux(prefetch_active, 0, lat_we)),
+            br_cmd_addr.eq(Mux(prefetch_active, issue_naddr, lat_naddr)),
+            br_cmd_last.eq(~prefetch_active),
+            br_cmd_ready.eq(~cmd_skid_v),
+            br_wdata_can_send.eq(~cmd_pipe_v),
+            cmd_up_fire.eq(br_cmd_valid & (~cmd_skid_v)),
+            cmd_ds_fire.eq(cmd_pipe_v & port.cmd.ready),
+            port.cmd.valid.eq(cmd_pipe_v),
+            port.cmd.we.eq(cmd_pipe_we),
+            port.cmd.addr.eq(cmd_pipe_addr),
+            port.wdata.valid.eq((c_state == 2) & br_wdata_can_send),
             port.wdata.data.eq(Replicate(lat_wdata, ratio)),
             Case(lat_sub, {i: port.wdata.we.eq(lat_sel << (4 * i)) for i in range(ratio)}),
             port.rdata.ready.eq(prefetch_active | warm | flushing | (c_state == 3)),
-            pf_cmd_acc.eq(prefetch_active & want_cmd & port.cmd.ready),
+            pf_cmd_acc.eq(prefetch_active & want_cmd & br_cmd_ready),
             pf_rv_dec.eq((prefetch_active | warm | flushing) & port.rdata.valid),
             inflight_next.eq(inflight_cmds + Mux(pf_cmd_acc, 1, 0) - Mux(pf_rv_dec, 1, 0)),
+            fifo_pop.eq(raw_fifo.re & raw_fifo.readable),
+            flushing_drop.eq(flushing & (~(prefetch_active | warm)) & port.rdata.valid),
+            reserved_next.eq(reserved_slots + Mux(pf_cmd_acc, 1, 0) - fifo_pop - flushing_drop),
         ]
         if hasattr(port.cmd, "last"):
-            self.comb += port.cmd.last.eq(~prefetch_active)
+            self.comb += port.cmd.last.eq(cmd_pipe_last)
 
         self.sync += [
             inflight_cmds.eq(inflight_next),
+            reserved_slots.eq(reserved_next),
+            If(
+                cmd_up_fire & (~cmd_ds_fire),
+                If(
+                    ~cmd_pipe_v,
+                    cmd_pipe_v.eq(1),
+                    cmd_pipe_we.eq(br_cmd_we),
+                    cmd_pipe_addr.eq(br_cmd_addr),
+                    cmd_pipe_last.eq(br_cmd_last),
+                ).Else(
+                    cmd_skid_v.eq(1),
+                    cmd_skid_we.eq(br_cmd_we),
+                    cmd_skid_addr.eq(br_cmd_addr),
+                    cmd_skid_last.eq(br_cmd_last),
+                ),
+            )
+            .Elif(
+                (~cmd_up_fire) & cmd_ds_fire,
+                If(
+                    cmd_skid_v,
+                    cmd_pipe_we.eq(cmd_skid_we),
+                    cmd_pipe_addr.eq(cmd_skid_addr),
+                    cmd_pipe_last.eq(cmd_skid_last),
+                    cmd_skid_v.eq(0),
+                ).Else(cmd_pipe_v.eq(0)),
+            )
+            .Elif(
+                cmd_up_fire & cmd_ds_fire,
+                If(
+                    cmd_skid_v,
+                    cmd_pipe_we.eq(cmd_skid_we),
+                    cmd_pipe_addr.eq(cmd_skid_addr),
+                    cmd_pipe_last.eq(cmd_skid_last),
+                    cmd_skid_we.eq(br_cmd_we),
+                    cmd_skid_addr.eq(br_cmd_addr),
+                    cmd_skid_last.eq(br_cmd_last),
+                ).Else(
+                    cmd_pipe_we.eq(br_cmd_we),
+                    cmd_pipe_addr.eq(br_cmd_addr),
+                    cmd_pipe_last.eq(br_cmd_last),
+                ),
+            ),
             If(pf_cmd_acc, issue_naddr.eq(issue_naddr + 1)),
             If(
                 pf_beat_fire,
@@ -518,12 +591,15 @@ class WishboneBurstToLiteDRAM(Module):
             .Elif(
                 c_state == 1,
                 If(~wb.cyc, c_aborted.eq(1)),
-                If(port.cmd.ready, c_state.eq(Mux(lat_we, 2, 3))),
+                If(br_cmd_ready, c_state.eq(Mux(lat_we, 2, 3))),
             )
             .Elif(
                 c_state == 2,
                 If(~wb.cyc, c_aborted.eq(1)),
-                If(port.wdata.ready, c_state.eq(Mux((~wb.cyc) | c_aborted, 0, 4))),
+                If(
+                    (br_wdata_can_send & port.wdata.ready),
+                    c_state.eq(Mux((~wb.cyc) | c_aborted, 0, 4)),
+                ),
             )
             .Elif(
                 c_state == 3,
