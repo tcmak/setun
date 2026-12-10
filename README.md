@@ -42,9 +42,10 @@ See **[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)** for the full 5-minute simulat
 **Current State:**
 - **Season 1 — COMPLETE:** 0-DSP `TernaryDot` + `GroupAccumulateScale` RTL verified across $6 \times 10^5$ Verilator vectors; Yosys + `nextpnr-ecp5` resource/Fmax baseline locked.
 - **Season 2 — COMPLETE (Gate 3 Passed):** `M0` golden model & `TTAPE v1.0` loader (`1.5`–`1.6`), `WeightUnpacker` + 4-row `TernaryTile` + `Requantize` (`2.3`–`2.5`, `2.8b`), LiteX `TernaryAccel` Wishbone burst DMA (`0.4`, `3.1`–`3.2b`), `AccelDriver` (`3.3a`), `setun run` 16-token `M0` decode (`3.4`), `setun diff` STRC debugger (`3.5`), `make sim-m0` with `reset_less` + SDRAM jitter (`3.6`), and [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) (`3.7`).
-- **Up Next (Season 3 — Gate 6):** Candidate DDR FPGA board selection (`6.1`), board target & `make fpga-build` (`6.2`), >= 100 MHz timing closure (`6.3`), `.ttape` DDR weight loader (`6.4`), `--backend board` (`3.3b`), and `M0` silicon bring-up (`6.5`–`6.6`).
+- **Season 3 — COMPLETE (Gate 6 Passed on Cyclone V Silicon):** Terasic DE10-Nano (`5CSEBA6U23I7`) `SetunDE10NanoSoC` target & `make fpga-build` (6.1–6.2, 7.3d), 0-DSP Quartus timing closure at `101.42 MHz` $F_{\max}$ / `100.00 MHz` sys_clk (6.3), `.ttape` DDR weight loader & `--backend board` with C99 `/dev/mem` Etherbone-TCP bridge (3.3b, 6.4), 561/561-op bit-exact M0 silicon parity + 256-token DDR3 soak (`3,598` GEMVs, `75.81%` bus utilization, `303.23 MB/s` over `f2h_sdram0`) (6.5), and `reports/bench_m0_de10nano.{json,md}` (`3,423.0 tok/s` HW decode, `5,051.7 tok/s` batched HW prefill, `0.396 ms` HW TTFT) (6.6).
+- **Up Next (Season 4 — M1 700M Silicon & Edge Gate):** Pre-silicon M1 (`1bitLLM/bitnet_b1_58-large`) exporter, pipelined burst bridges (7.3c), schedule compiler, `setun bench`, and `setun export-edge` are merged; next up is staging the `~172 MiB` M1 `.ttape` arena into DE10-Nano reserved DDR3 (`0x2000_0000`) for end-to-end 700M silicon inference, perplexity parity, and on-board C99 runner benchmarks (7.2b, 7.3b, 7.4b, 8.1c, 8.3b).
 
-* **Facts Checked:** `2026-11-26`
+* **Facts Checked:** `2026-12-10`
 
 * **Planning & Governance:**
 
