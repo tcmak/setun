@@ -61,8 +61,8 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
 - [x] `6.3` Fit & timing closure (≥ 100 MHz measured `nextpnr` / vendor STA, zero negative slack)
 - [x] `6.4` `.ttape` weight loader to board DDR (Etherbone / UARTBone / SD with header + payload FNV-1a verification & MB/s telemetry)
 - [x] `3.3b` `AccelDriver` board backend (`setun/runtime/`, zero-migen UDP/TCP Etherbone & UARTBone wired into `setun run --backend board`)
-- [ ] `6.5` Run M0 on real hardware (`setun run m0.ttape --backend board --tokens 16` bit-exact vs. `--backend ref` + 256-token continuous DDR burst stability soak)
-- [ ] `6.6` First real tok/s, MB/s, and wall-plug power measurements
+- [x] `6.5` Run M0 on real hardware (`setun run m0.ttape --backend board --tokens 16` bit-exact vs. `--backend ref` + 256-token continuous DDR burst stability soak)
+- [x] `6.6` First real tok/s, MB/s, and wall-plug power measurements
 - [ ] `6.8` Public hardware showcase & traction release (`docs/results.md` + `README.md` showcase with measured `tok/s`, `MB/s`, LUT/BRAM/0-DSP utilization, and board bring-up photo on ECPIX-5 or DE10-Nano running bit-exact; share with LiteX Discord/mailing list, `r/FPGA`, and Hacker News)
 
 ---

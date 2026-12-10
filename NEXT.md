@@ -1,6 +1,6 @@
 # Next Up
 
-- **Current Focus:** DE10-Nano Silicon Bring-Up (`6.5`, `6.6`, `7.2b`, `7.3b`, `7.4b`, `8.3b`)
+- **Current Focus:** DE10-Nano Silicon Bring-Up (`7.2b`, `7.3b`, `7.4b`, `8.3b`)
 - **Completed Pre-Silicon Milestones (100% COMPLETE):**
   - **Dual-Target >= 105 MHz Strict 0-DSP Timing Closure (`ADR-017` COMPLETE):** DE10-Nano Quartus 4-corner `-40C..+100C` STA at **`105.64 MHz`** (`WNS = +0.534 ns`, `.sof` + compressed `.rbf` + `build/fpga/de10nano/csr.json` archived) and ECPIX-5 `nextpnr-ecp5` at **`105.53 MHz`** (`WNS = +0.524 ns`, `.bit` archived).
   - **Track A (`7.1`, `7.2a`, `7.3a`, `7.3c`, `7.3d`, `7.4a` COMPLETE pre-board)**
