@@ -152,6 +152,11 @@ class HybridM1Runner:
         self._hw_rows: int = max(1, t_info & 0xFF)
         self._hw_lanes: int = max(1, (t_info >> 8) & 0xFF)
         hw_max_k = max(self._hw_lanes, b_caps & 0xFFFF)
+        hw_cap_rows = (b_caps >> 16) & 0xFFFF
+        if hw_cap_rows > 0:
+            self.hw_max_rows = (
+                hw_cap_rows if self.hw_max_rows is None else min(self.hw_max_rows, hw_cap_rows)
+            )
         self._tile_act_slices: int = max(8 * (hw_max_k // self._hw_lanes), 128)
 
         projs_all = [getattr(ly, p) for ly in self.model.layers for p in PROJ_NAMES]

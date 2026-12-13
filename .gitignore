@@ -16,3 +16,7 @@ sim_build/
 *.swp
 *.swo
 .cache/
+
+# Large M1+ checkpoints (keep tiny m0_*.ttape fixtures tracked)
+models/*.ttape
+!models/m0_*.ttape

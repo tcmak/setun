@@ -590,10 +590,38 @@ def fetch_hf_checkpoint(
         header_sha: str | None = None
         tmp_part = fpath.with_suffix(fpath.suffix + ".part")
         with urllib.request.urlopen(req, timeout=timeout_s) as resp, tmp_part.open("wb") as wf:
-            raw_etag = resp.headers.get("X-Linked-ETag") or resp.headers.get("ETag") or ""
+            final_url = getattr(resp, "url", "") or ""
+            redirected_off_hf = (
+                final_url.startswith("http") and "://huggingface.co/" not in final_url
+            )
+            xet_hash = (resp.headers.get("X-Xet-Hash") or "").strip().strip('"').lower()
+            fallback_etag = "" if redirected_off_hf else (resp.headers.get("ETag") or "")
+            raw_etag = resp.headers.get("X-Linked-ETag") or fallback_etag
             clean_etag = raw_etag.strip().strip('"').removeprefix("W/").strip('"')
-            if len(clean_etag) == 64 and all(c in "0123456789abcdefABCDEF" for c in clean_etag):
+            if (
+                len(clean_etag) == 64
+                and all(c in "0123456789abcdefABCDEF" for c in clean_etag)
+                and clean_etag.lower() != xet_hash
+            ):
                 header_sha = clean_etag.lower()
+            elif redirected_off_hf and exp_sha is None:
+                import json as _json
+
+                api_req = urllib.request.Request(
+                    f"https://huggingface.co/api/models/{repo_id}/tree/{revision}?recursive=true",
+                    headers={"User-Agent": "setun-ttape-fetcher/0.1"},
+                )
+                with urllib.request.urlopen(api_req, timeout=timeout_s) as api_resp:
+                    tree_items = _json.loads(api_resp.read().decode("utf-8"))
+                if isinstance(tree_items, list):
+                    for item in tree_items:
+                        if isinstance(item, dict) and item.get("path") == fname:
+                            lfs = item.get("lfs")
+                            if isinstance(lfs, dict) and isinstance(lfs.get("oid"), str):
+                                oid = lfs["oid"].removeprefix("sha256:").lower()
+                                if len(oid) == 64:
+                                    header_sha = oid
+                            break
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:

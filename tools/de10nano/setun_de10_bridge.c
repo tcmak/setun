@@ -1,15 +1,18 @@
 /*
- * setun_de10_bridge.c — Zero-dependency C99 DE10-Nano /dev/mem hardware probe
- * and LiteX Etherbone-over-TCP server (`eb-tcp://192.168.10.2:1234`).
+ * setun_de10_bridge.c — Zero-dependency C99 DE10-Nano /dev/mem hardware probe,
+ * direct DDR3 arena loader, and LiteX Etherbone-over-TCP server (`eb-tcp://192.168.10.2:1234`).
  *
  * Build on Terasic DE10-Nano (Cortex-A9 Linux):
  *   gcc -std=c99 -O2 -Wall -Wextra setun_de10_bridge.c -o setun_de10_bridge
  *
  * Modes:
- *   ./setun_de10_bridge --probe          Verify FPGA User Mode, enable HPS bridges,
- *                                        probe ctrl_scratch, read SoC identifier & info.
- *   ./setun_de10_bridge --serve [1234]   Serve LiteX Etherbone TCP on port 1234 for
- *                                        `setun run|bench|load-weights --backend board`.
+ *   ./setun_de10_bridge --probe               Verify FPGA User Mode, enable HPS bridges,
+ *                                             probe ctrl_scratch, read SoC identifier & info.
+ *   ./setun_de10_bridge --load-ddr <bin>      Load raw .ddr.bin directly into reserved DDR3
+ *                                             (phys 0x2000_0000 / SoC 0x4000_0000) and verify
+ *                                             uncached readback FNV-1a-32 & FNV-1a-64 hashes.
+ *   ./setun_de10_bridge --serve [1234]        Serve LiteX Etherbone TCP on port 1234 for
+ *                                             `setun run|bench|load-weights --backend board`.
  */
 #define _FILE_OFFSET_BITS 64
 #define _POSIX_C_SOURCE 200809L
@@ -26,6 +29,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Cyclone V HPS physical register addresses */
@@ -49,8 +53,8 @@
 #define CSR_CTRL_BUS_ERR_OFF    0x0008u
 #define CSR_IDENT_MEM_OFF       0x0800u
 #define CSR_ACCEL_CFG_OFF       0x1004u
-#define CSR_ACCEL_STATUS_OFF    0x1010u
 #define CSR_ACCEL_INFO_OFF      0x1008u
+#define CSR_ACCEL_STATUS_OFF    0x100Cu
 
 struct bridge_ctx {
     int mem_fd;
@@ -60,6 +64,12 @@ struct bridge_ctx {
     uint32_t ram_size;
     int mock_mode;
 };
+
+static double monotonic_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 static uint32_t be32_read(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -103,14 +113,14 @@ static int check_and_enable_hps_bridges(int fd) {
     if (mode != 4u) {
         fprintf(stderr,
                 "[setun-bridge] ERROR: Cyclone V FPGA is NOT in User Mode (expected mode=4, got %" PRIu32 ").\n"
-                "               Refusing lwhps2fpga access to avoid AXI hang. Check /mnt/boot/de10-nano.rbf.\n",
+                "               Refusing lwhps2fpga access to avoid AXI hang. Check /media/FAT/de10-nano.rbf.\n",
                 mode);
         return -1;
     }
 
     if (phys_reg_rw(fd, CYCV_RSTMGR_BASE + CYCV_RSTMGR_BRG_OFF, 0, 0, &brg) != 0) return -1;
     if ((brg & 0x2u) != 0u) {
-        uint32_t new_brg = brg & ~0x2u; /* Clear bit 1 to take lwhps2fpga out of reset */
+        uint32_t new_brg = brg & ~0x2u;
         printf("[setun-bridge] Releasing lwhps2fpga reset: brgmodrst 0x%08" PRIx32 " -> 0x%08" PRIx32 "\n",
                brg, new_brg);
         if (phys_reg_rw(fd, CYCV_RSTMGR_BASE + CYCV_RSTMGR_BRG_OFF, 1, new_brg, &brg) != 0) return -1;
@@ -120,7 +130,7 @@ static int check_and_enable_hps_bridges(int fd) {
 
     if (phys_reg_rw(fd, CYCV_SDR_BASE + CYCV_SDR_PORT_OFF, 0, 0, &port) != 0) return -1;
     if ((port & 0x1FFu) != 0x1FFu) {
-        uint32_t new_port = port | 0x1FFu; /* Enable f2h_sdram0 cmd + read/write ports */
+        uint32_t new_port = port | 0x1FFu;
         printf("[setun-bridge] Enabling f2h_sdram0 ports: fpgaportrst 0x%08" PRIx32 " -> 0x%08" PRIx32 "\n",
                port, new_port);
         if (phys_reg_rw(fd, CYCV_SDR_BASE + CYCV_SDR_PORT_OFF, 1, new_port, &port) != 0) return -1;
@@ -196,11 +206,124 @@ static int run_soc_probe(struct bridge_ctx *ctx) {
     return (rg == 0xCAFE5E70u) ? 0 : -1;
 }
 
+static int load_ddr_file(struct bridge_ctx *ctx, const char *path, uint32_t ddr_offset, int do_verify) {
+    if ((ddr_offset & 0x3u) != 0u) {
+        fprintf(stderr, "[setun-bridge] --offset 0x%08" PRIx32 " must be 4-byte aligned\n", ddr_offset);
+        return -1;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        perror("[setun-bridge] fopen --load-ddr");
+        return -1;
+    }
+    if (fseeko(fp, 0, SEEK_END) != 0) {
+        perror("[setun-bridge] fseeko");
+        fclose(fp);
+        return -1;
+    }
+    off_t fsize = ftello(fp);
+    if (fsize <= 0 || (uint64_t)ddr_offset + (uint64_t)fsize > (uint64_t)ctx->ram_size) {
+        fprintf(stderr, "[setun-bridge] Invalid DDR image size %" PRId64 " at offset 0x%08" PRIx32 " (ram_size=0x%08" PRIx32 ")\n",
+                (int64_t)fsize, ddr_offset, ctx->ram_size);
+        fclose(fp);
+        return -1;
+    }
+    rewind(fp);
+
+    size_t chunk_sz = 1024u * 1024u;
+    uint8_t *buf = (uint8_t *)malloc(chunk_sz);
+    if (!buf) {
+        fclose(fp);
+        return -1;
+    }
+
+    uint32_t src_fnv32 = 0x811C9DC5u;
+    uint64_t src_fnv64 = 0xCBF29CE484222325ULL;
+    size_t written = 0;
+    double t0 = monotonic_sec();
+
+    while (written < (size_t)fsize) {
+        size_t want = (size_t)fsize - written;
+        if (want > chunk_sz) want = chunk_sz;
+        size_t got = fread(buf, 1, want, fp);
+        if (got == 0) {
+            fprintf(stderr, "[setun-bridge] Short read on %s\n", path);
+            free(buf);
+            fclose(fp);
+            return -1;
+        }
+        for (size_t i = 0; i < got; i++) {
+            src_fnv32 ^= (uint32_t)buf[i];
+            src_fnv32 *= 0x01000193u;
+            src_fnv64 ^= (uint64_t)buf[i];
+            src_fnv64 *= 0x00000100000001B3ULL;
+        }
+        /* Write 32-bit aligned words + tail bytes to uncached DDR mmap */
+        volatile uint8_t *dst = ctx->ram_mm + ddr_offset + written;
+        size_t n_words = got / 4u;
+        const uint32_t *wsrc = (const uint32_t *)(const void *)buf;
+        volatile uint32_t *wdst = (volatile uint32_t *)dst;
+        for (size_t w = 0; w < n_words; w++) {
+            wdst[w] = wsrc[w];
+        }
+        for (size_t b = n_words * 4u; b < got; b++) {
+            dst[b] = buf[b];
+        }
+        written += got;
+    }
+    __sync_synchronize();
+    double t1 = monotonic_sec();
+    fclose(fp);
+
+    double mb = (double)written / (1024.0 * 1024.0);
+    double w_sec = (t1 - t0 > 1e-9) ? (t1 - t0) : 1e-9;
+    printf("[setun-bridge] Wrote %zu B (%.2f MiB) -> phys 0x%08" PRIx32 " (SoC 0x%08" PRIx32 ") in %.3f s (%.1f MiB/s)\n",
+           written, mb, DE10_RAM_PHYS_BASE + ddr_offset, SOC_RAM_BASE + ddr_offset, w_sec, mb / w_sec);
+
+    if (do_verify) {
+        double tv0 = monotonic_sec();
+        uint32_t rd_fnv32 = 0x811C9DC5u;
+        uint64_t rd_fnv64 = 0xCBF29CE484222325ULL;
+        size_t checked = 0;
+        while (checked < written) {
+            size_t want = written - checked;
+            if (want > chunk_sz) want = chunk_sz;
+            const volatile uint8_t *src = ctx->ram_mm + ddr_offset + checked;
+            size_t n_words = want / 4u;
+            const volatile uint32_t *wsrc = (const volatile uint32_t *)src;
+            uint32_t *wdst = (uint32_t *)(void *)buf;
+            for (size_t w = 0; w < n_words; w++) {
+                wdst[w] = wsrc[w];
+            }
+            for (size_t b = n_words * 4u; b < want; b++) {
+                buf[b] = src[b];
+            }
+            for (size_t i = 0; i < want; i++) {
+                rd_fnv32 ^= (uint32_t)buf[i];
+                rd_fnv32 *= 0x01000193u;
+                rd_fnv64 ^= (uint64_t)buf[i];
+                rd_fnv64 *= 0x00000100000001B3ULL;
+            }
+            checked += want;
+        }
+        double tv1 = monotonic_sec();
+        double v_sec = (tv1 - tv0 > 1e-9) ? (tv1 - tv0) : 1e-9;
+        int ok = (rd_fnv32 == src_fnv32) && (rd_fnv64 == src_fnv64);
+        printf("[setun-bridge] DDR readback verify: fnv1a_32=0x%08" PRIx32 " fnv1a_64=0x%016" PRIx64 " in %.3f s (%.1f MiB/s) [%s]\n",
+               rd_fnv32, rd_fnv64, v_sec, mb / v_sec, ok ? "PASS" : "FAIL");
+        free(buf);
+        return ok ? 0 : -1;
+    }
+
+    free(buf);
+    return 0;
+}
+
 static int recv_exact(int fd, uint8_t *buf, size_t n) {
     size_t off = 0;
     while (off < n) {
         ssize_t r = recv(fd, buf + off, n - off, 0);
-        if (r == 0) return 0; /* clean EOF */
+        if (r == 0) return 0;
         if (r < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -279,13 +402,22 @@ static void handle_client(struct bridge_ctx *ctx, int cfd) {
 int main(int argc, char **argv) {
     int do_probe_only = 0;
     int mock_mode = 0;
+    int do_verify = 1;
     int port = 1234;
+    const char *load_ddr_path = NULL;
+    uint32_t ddr_offset = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--probe") == 0) {
             do_probe_only = 1;
         } else if (strcmp(argv[i], "--mock") == 0) {
             mock_mode = 1;
+        } else if (strcmp(argv[i], "--no-verify") == 0) {
+            do_verify = 0;
+        } else if (strcmp(argv[i], "--load-ddr") == 0 && i + 1 < argc) {
+            load_ddr_path = argv[++i];
+        } else if (strcmp(argv[i], "--offset") == 0 && i + 1 < argc) {
+            ddr_offset = (uint32_t)strtoul(argv[++i], NULL, 0);
         } else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) {
             port = atoi(argv[++i]);
         } else if (argv[i][0] >= '0' && argv[i][0] <= '9') {
@@ -335,6 +467,10 @@ int main(int argc, char **argv) {
         }
         ctx.csr_mm = (volatile uint8_t *)c_map;
         ctx.ram_mm = (volatile uint8_t *)r_map;
+    }
+
+    if (load_ddr_path != NULL) {
+        return (load_ddr_file(&ctx, load_ddr_path, ddr_offset, do_verify) == 0) ? 0 : 1;
     }
 
     if (run_soc_probe(&ctx) != 0) {

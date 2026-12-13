@@ -528,8 +528,8 @@ def build_board(
     rows: int = 4,
     lanes: int = 64,
     group_size: int = 128,
-    max_k: int = 2048,
-    max_rows: int = 2048,
+    max_k: int = 4096,
+    max_rows: int = 4096,
     sys_clk_freq: int = int(100e6),
     seed: int = 1,
     nodsp: bool = True,
@@ -802,6 +802,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--rows", type=int, default=4)
     p.add_argument("--lanes", type=int, default=64)
     p.add_argument("--group-size", type=int, default=128)
+    p.add_argument("--max-k", type=int, default=4096)
+    p.add_argument("--max-rows", type=int, default=4096)
     p.add_argument("--sys-clk-freq", type=int, default=int(100e6))
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--use-dsp", action="store_true")
@@ -816,6 +818,8 @@ def main(argv: list[str] | None = None) -> None:
         rows=args.rows,
         lanes=args.lanes,
         group_size=args.group_size,
+        max_k=args.max_k,
+        max_rows=args.max_rows,
         sys_clk_freq=args.sys_clk_freq,
         seed=args.seed,
         nodsp=not args.use_dsp,
