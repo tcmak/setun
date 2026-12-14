@@ -92,7 +92,7 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
   - [x] `7.4` Live terminal text generation (`setun run --prompt --tokenizer`, 5 prompts × 64 greedy tokens bit-exact vs. `1.5b` golden)
     - [x] `7.4a` Pre-board (`ref` CLI / `AccelDriver`): `320/320` greedy tokens & streamed text verified bit-exact across all 5 canonical prompts (`45.56M` cycles/step = `~2.2 tok/s` projected at `100 MHz` `R=4, L=64`)
     - [x] `7.4b` Silicon (`board`): Verified `320/320` greedy tokens + UTF-8 CLI streaming bit-exact on physical DE10-Nano (`104.60 MHz` STA bitstream, `91.57%` bus util)
-  - [ ] `7.5` & `7.6` Silicon 1-hour stability soak, hardware perplexity parity, and `tok/s` vs. roofline bandwidth report
+  - [x] `7.5` & `7.6` Silicon 1-hour stability soak (`3703s`, `1,920` tokens, `354.30 GB` DDR3, `0` errors), hardware perplexity parity (`19.5144`), and roofline report (`docs/results.md`)
 - **Track B — Full Decoder on Chip with Command Sequencer (Gate 4):** `4.1`–`4.8`, `4.10`, `4.11`.
 - **Track C — Hardware Command-Schedule Emitter `setun pack-schedule | inspect` (Gate 5):** Lower `.ttape` layer graphs into static DMA/command-sequencer descriptor tables (`5.1`–`5.8`; strictly hardware descriptor packing, not a general host compiler).
 - **Track D — Minimal Board Driver & Hardware CLI (`setun run | bench`):** Thin UART/DMA/Etherbone/`devmem` driver in `setun/runtime/`, `--schedule` fast-path execution in `setun run`, and cycle/throughput/power measurement harness (`8.1`, `8.3`; zero HTTP/serving stack):

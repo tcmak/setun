@@ -463,7 +463,7 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 ### 6.6 Measurements [M] · *S3*
 - **Do:** tokens/s, bandwidth utilization, power (inline meter), compared with Phase 1 baselines.
 - **Accept:**
-  - [ ] `docs/results.md` updated with method and raw data
+  - [x] `docs/results.md` updated with method and raw data (`reports/bench_m0_de10nano.*`, `reports/bench_m1_de10nano.*`)
 
 ### 6.7 Hardware-in-the-loop CI [L] · *deferred*
 - **Do:** board attached to self-hosted runner; nightly flash-and-test.
@@ -507,13 +507,13 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 
 ### 7.5 Stability [M] · *Track A*
 - **Accept:**
-  - [ ] 1-hour soak with zero errors or hangs
-  - [ ] hardware perplexity on a fixed sample equals golden model
+  - [x] 1-hour soak (`3703.4 s`, `30` x `64` tokens, `354.30 GB` DDR3) with zero errors or hangs (`reports/soak_m1_de10nano.md`)
+  - [x] post-soak hardware perplexity on fixed sample equals golden integer model (`19.5144 == 19.5144`)
 
 ### 7.6 Performance vs bound [S] · *Track A*
 - **Do:** compare measured tokens/s with `usable_bandwidth ÷ bytes_read_per_token`.
 - **Accept:**
-  - [ ] written analysis of gap with top three causes
+  - [x] written analysis of `91.57%` (`2.0101` vs `2.1952 tok/s`) roofline gap with top three causes (`docs/results.md`)
 
 **Gate 7 (v0.1 demo):** M1 generates text on hardware via `setun run`, matching golden; results published in `docs/results.md`.
 
