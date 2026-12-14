@@ -785,6 +785,8 @@ def test_lwhps_csr_bridge_and_offset_avalon_guards_migen() -> None:
         yield off_dut.bus.stb.eq(1)
         yield
         yield
+        yield
+        assert (yield off_dut.av_write) == 1
         assert (yield off_dut.av_addr) == 64 + 3
         for _ in range(4):
             yield

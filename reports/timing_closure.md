@@ -1,15 +1,15 @@
 # Task 6.3 & ADR-017 — Dual-Target FPGA Fit, Sync-BRAM Inference & >= 100 MHz Timing Closure
 
-## 1. Terasic DE10-Nano Full-SoC 4-Corner TimeQuest STA Summary (`SetunDE10NanoSoC`, `R=4, L=64`)
+## 1. Terasic DE10-Nano Full-SoC 4-Corner TimeQuest STA Summary (`SetunDE10NanoSoC`, `R=4, L=64, max_k=4096, max_rows=4096`)
 
 - **Target Device:** Intel Cyclone V SE `5CSEBA6U23I7` (`-I7` Industrial `-40C..+100C`, `seed=1`, `sys_clk = 100.0 MHz`, `nodsp = true`)
-- **Achieved `sys_clk` (`divclk`) Fmax:** **`105.64 MHz`** (`sys_wns_ns = +0.534 ns` at worst `-40C` industrial corner; zero negative slack across all 4 `Slow/Fast 1100mV` `-40C/+100C` corners)
-- **Logic & Register Utilization:** **`9,304 / 41,910 ALMs`** (`22.2%`), **`10,938 FFs`**
-- **Synchronous BRAM Utilization:** **`54 / 553 M10K`** (`9.8%`, `0` MLAB / async LUTRAM)
+- **Achieved `sys_clk` (`divclk`) Fmax:** **`104.60 MHz`** (`sys_wns_ns = +0.440 ns` at worst `-40C` industrial corner; zero negative slack across all 4 `Slow/Fast 1100mV` `-40C/+100C` corners)
+- **Logic & Register Utilization:** **`9,580 / 41,910 ALMs`** (`22.9%`), **`11,364 FFs`**
+- **Synchronous BRAM Utilization:** **`81 / 553 M10K`** (`14.6%`, `0` MLAB / async LUTRAM)
 - **DSP Utilization:** **`0 / 112`** (`nodsp = true`)
-- **Bitstream Artifacts (`seed=1`):**
-  - `.sof` SHA-256: `d0c8d59cc9057cd0f6be4d74620eeb8f73d6472ad9ddadfacdc4875171a39f85`
-  - `.rbf` SHA-256: `0570b8d755945ae282fbdc32f350636dff219500eab1d8b9c4246b9953e876f3`
+- **Bitstream Artifacts (`seed=1`, `4096 x 4096` M1 scratchpads):**
+  - `.sof` SHA-256: `dd8df0bab653df390080cfaac75e81ac7c01d9d8380ac6b8222c14493169135e`
+  - `.rbf` SHA-256: `ffef0de99207179e9c080122b2201c238d7721d58f8c58b96c726bdf1cb27dac`
 
 ## 2. LambdaConcept ECPIX-5 Full-SoC Place-and-Route Summary (`SetunECPIX5SoC`, `R=4, L=64`)
 
@@ -21,7 +21,7 @@
 - **DSP Utilization:** **`0 / 156 MULT18X18D`** (`nodsp = true`)
 - **Reproducible Bitstream SHA-256 (`seed=1`):** `c67456ba5bb2d078f18a62c4c235e1b02b8b7d0f9653d342df005ebbe890a50c`
 
-## 3. Critical-Path Closure Progression (`33.46 MHz` -> `105.64 MHz` DE10-Nano / `105.53 MHz` ECPIX-5)
+## 3. Critical-Path Closure Progression (`33.46 MHz` -> `104.60 MHz` DE10-Nano `4096x4096` / `105.53 MHz` ECPIX-5)
 
 1. **Synchronous `DP16KD` / `M10K` BRAM Inference (`0` Async LUTRAM, `-20k LUT4`):**
    Replaced asynchronous LUTRAM activation reads in `TernaryTile` with synchronous BRAM ports and inferred `DP16KD`/`M10K` FIFOs and stripe-replay memories (`48 DP16KD` on ECPIX-5, `54 M10K` on DE10-Nano).
@@ -32,4 +32,4 @@
 4. **Carry-Free DMA Launch & 2-Entry FIFO Output Register Slices (`TernaryAccel`):**
    Added `_DMA_ACT_PREP`, collapsed `batch_load_words`/`batch_total_slices` into a 2-level narrow `batch_total_groups` product, registered `b_out_pending_r`/`b_out_cur_rows_r`, and decoupled `scale_fifo`/`trit_fifo` BRAM `CE` pins from `WeightUnpacker` backpressure via 2-entry `_StreamSkidSlice` slices.
 5. **Pipelined DRAM Burst Bridges (`WishboneBurstToAvalonMM` & `WishboneBurstToLiteDRAM`):**
-   Replaced combinational FIFO+inflight carry chains in `WishboneBurstToLiteDRAM` with a registered `reserved_slots` counter and a 2-entry `II=1` `port.cmd` register slice decoupling 8-bank `LiteDRAMCrossbar` command arbitration.
+   Replaced combinational FIFO+inflight carry chains in both `WishboneBurstToLiteDRAM` (`reserved_slots` + 2-entry `port.cmd` register slice) and `WishboneBurstToAvalonMM` (`reserved_words` + 2-entry Avalon-MM command skid slice driving Cyclone V's fixed `f2sdram` hard macro directly from flip-flops, lifting `4096 x 4096` M1-config worst-case `-40C` `Fmax` from `93.68 MHz` / `-0.675 ns` to `104.60 MHz` / `+0.440 ns`).

@@ -112,14 +112,42 @@ class WishboneBurstToAvalonMM(Module):
         burst_cmd_acc = Signal()
         burst_rv_dec = Signal()
         inflight_next = Signal(len(inflight_beats))
+        reserved_words = Signal(max=fifo_depth + burst_words + 4)
+        fifo_pop = Signal()
+        flushing_drop = Signal()
+        reserved_next = Signal(len(reserved_words))
+
+        # 2-entry registered Avalon-MM command slice decoupling combinational FIFO/WB control
+        # from the fixed Cyclone V HPS f2sdram hard macro (`cmd_valid_0` setup path).
+        br_cmd_valid = Signal()
+        br_cmd_ready = Signal()
+        br_cmd_write = Signal()
+        br_cmd_addr = Signal(address_bits)
+        br_cmd_burst = Signal(8)
+        br_cmd_be = Signal(4)
+        br_cmd_wdata = Signal(32)
+        cmd_up_fire = Signal()
+        cmd_ds_fire = Signal()
+
+        cmd_pipe_v = Signal()
+        cmd_pipe_wr = Signal(reset_less=True)
+        cmd_pipe_addr = Signal(address_bits, reset_less=True)
+        cmd_pipe_burst = Signal(8, reset_less=True)
+        cmd_pipe_be = Signal(4, reset_less=True)
+        cmd_pipe_wdata = Signal(32, reset_less=True)
+
+        cmd_skid_v = Signal()
+        cmd_skid_wr = Signal(reset_less=True)
+        cmd_skid_addr = Signal(address_bits, reset_less=True)
+        cmd_skid_burst = Signal(8, reset_less=True)
+        cmd_skid_be = Signal(4, reset_less=True)
+        cmd_skid_wdata = Signal(32, reset_less=True)
 
         self.comb += [
             local_addr.eq(Mux(prefetch_active, issue_addr, lat_addr)),
             rem_to_top.eq(eff_window_words - issue_addr),
             cmd_burst.eq(Mux(rem_to_top < burst_words, rem_to_top[:8], burst_words)),
-            room_ok.eq(
-                (burst_words > 1) & ((rdata_fifo.level + inflight_beats) <= max_inflight_words)
-            ),
+            room_ok.eq((burst_words > 1) & (reserved_words <= max_inflight_words)),
             want_more.eq(
                 prefetch_active
                 & wb.cyc
@@ -135,21 +163,89 @@ class WishboneBurstToAvalonMM(Module):
             rdata_fifo.din.eq(av_rdata),
             rdata_fifo.we.eq((prefetch_active | warm) & av_rvalid),
             rdata_fifo.re.eq(Mux(flushing, rdata_fifo.readable, pf_beat_fire)),
-            av_addr.eq(Constant(base_word_offset, address_bits) + local_addr),
-            av_burstcount.eq(Mux(prefetch_active, cmd_burst, Constant(1, 8))),
-            av_byteenable.eq(Mux(prefetch_active | (~lat_we), Constant(0xF, 4), lat_sel)),
-            av_wdata.eq(lat_wdata),
-            av_write.eq((~prefetch_active) & (s_state == 1) & lat_we),
-            av_read.eq(Mux(prefetch_active, want_more, (s_state == 1) & (~lat_we))),
-            burst_cmd_acc.eq(prefetch_active & want_more & (~av_waitreq)),
+            br_cmd_valid.eq(Mux(prefetch_active, want_more, s_state == 1)),
+            br_cmd_write.eq((~prefetch_active) & lat_we),
+            br_cmd_addr.eq(Constant(base_word_offset, address_bits) + local_addr),
+            br_cmd_burst.eq(Mux(prefetch_active, cmd_burst, Constant(1, 8))),
+            br_cmd_be.eq(Mux(prefetch_active | (~lat_we), Constant(0xF, 4), lat_sel)),
+            br_cmd_wdata.eq(lat_wdata),
+            br_cmd_ready.eq(~cmd_skid_v),
+            cmd_up_fire.eq(br_cmd_valid & br_cmd_ready),
+            cmd_ds_fire.eq(cmd_pipe_v & (~av_waitreq)),
+            av_addr.eq(cmd_pipe_addr),
+            av_burstcount.eq(cmd_pipe_burst),
+            av_byteenable.eq(cmd_pipe_be),
+            av_wdata.eq(cmd_pipe_wdata),
+            av_write.eq(cmd_pipe_v & cmd_pipe_wr),
+            av_read.eq(cmd_pipe_v & (~cmd_pipe_wr)),
+            burst_cmd_acc.eq(prefetch_active & want_more & br_cmd_ready),
             burst_rv_dec.eq((prefetch_active | warm | flushing) & av_rvalid),
             inflight_next.eq(
                 inflight_beats + Mux(burst_cmd_acc, cmd_burst, 0) - Mux(burst_rv_dec, 1, 0)
+            ),
+            fifo_pop.eq(rdata_fifo.re & rdata_fifo.readable),
+            flushing_drop.eq(flushing & (~(prefetch_active | warm)) & av_rvalid),
+            reserved_next.eq(
+                reserved_words + Mux(burst_cmd_acc, cmd_burst, 0) - fifo_pop - flushing_drop
             ),
         ]
 
         self.sync += [
             inflight_beats.eq(inflight_next),
+            reserved_words.eq(reserved_next),
+            If(
+                cmd_up_fire & (~cmd_ds_fire),
+                If(
+                    ~cmd_pipe_v,
+                    cmd_pipe_v.eq(1),
+                    cmd_pipe_wr.eq(br_cmd_write),
+                    cmd_pipe_addr.eq(br_cmd_addr),
+                    cmd_pipe_burst.eq(br_cmd_burst),
+                    cmd_pipe_be.eq(br_cmd_be),
+                    cmd_pipe_wdata.eq(br_cmd_wdata),
+                ).Else(
+                    cmd_skid_v.eq(1),
+                    cmd_skid_wr.eq(br_cmd_write),
+                    cmd_skid_addr.eq(br_cmd_addr),
+                    cmd_skid_burst.eq(br_cmd_burst),
+                    cmd_skid_be.eq(br_cmd_be),
+                    cmd_skid_wdata.eq(br_cmd_wdata),
+                ),
+            )
+            .Elif(
+                (~cmd_up_fire) & cmd_ds_fire,
+                If(
+                    cmd_skid_v,
+                    cmd_pipe_wr.eq(cmd_skid_wr),
+                    cmd_pipe_addr.eq(cmd_skid_addr),
+                    cmd_pipe_burst.eq(cmd_skid_burst),
+                    cmd_pipe_be.eq(cmd_skid_be),
+                    cmd_pipe_wdata.eq(cmd_skid_wdata),
+                    cmd_skid_v.eq(0),
+                ).Else(cmd_pipe_v.eq(0)),
+            )
+            .Elif(
+                cmd_up_fire & cmd_ds_fire,
+                If(
+                    cmd_skid_v,
+                    cmd_pipe_wr.eq(cmd_skid_wr),
+                    cmd_pipe_addr.eq(cmd_skid_addr),
+                    cmd_pipe_burst.eq(cmd_skid_burst),
+                    cmd_pipe_be.eq(cmd_skid_be),
+                    cmd_pipe_wdata.eq(cmd_skid_wdata),
+                    cmd_skid_wr.eq(br_cmd_write),
+                    cmd_skid_addr.eq(br_cmd_addr),
+                    cmd_skid_burst.eq(br_cmd_burst),
+                    cmd_skid_be.eq(br_cmd_be),
+                    cmd_skid_wdata.eq(br_cmd_wdata),
+                ).Else(
+                    cmd_pipe_wr.eq(br_cmd_write),
+                    cmd_pipe_addr.eq(br_cmd_addr),
+                    cmd_pipe_burst.eq(br_cmd_burst),
+                    cmd_pipe_be.eq(br_cmd_be),
+                    cmd_pipe_wdata.eq(br_cmd_wdata),
+                ),
+            ),
             If(burst_cmd_acc, issue_addr.eq(issue_addr + cmd_burst)),
             If(pf_beat_fire, head_addr.eq(head_addr + 1)),
             If(
@@ -208,19 +304,8 @@ class WishboneBurstToAvalonMM(Module):
                 s_state == 1,
                 If(~wb.cyc, s_aborted.eq(1)),
                 If(
-                    ~av_waitreq,
-                    If(
-                        lat_we,
-                        s_state.eq(Mux((~wb.cyc) | s_aborted, 0, 3)),
-                    ).Else(
-                        If(
-                            av_rvalid,
-                            single_rdata_r.eq(av_rdata),
-                            s_state.eq(Mux((~wb.cyc) | s_aborted, 0, 3)),
-                        ).Else(
-                            s_state.eq(2),
-                        )
-                    ),
+                    br_cmd_ready,
+                    s_state.eq(Mux(lat_we, Mux((~wb.cyc) | s_aborted, 0, 3), 2)),
                 ),
             )
             .Elif(
