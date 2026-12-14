@@ -188,7 +188,7 @@ def deserialize_m1_ttape(blob: bytes, *, rope_dtype: str = "fp32") -> M1Model:
 
     tok_embeddings = np.concatenate(emb_shards, axis=0)
     lm_head = np.concatenate(lm_shards, axis=0) if lm_shards else None
-    dense_list = load_ttape_layers(blob, reader_profile="extended")
+    dense_list = load_ttape_layers(blob, reader_profile="extended", _prevalidated_sections=sec_map)
     all_scales: dict[str, float] = {k: float(v) for k, v in qp["proj_scales"].items()}
 
     layers: list[M1LayerWeights] = []

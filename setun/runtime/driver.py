@@ -207,12 +207,23 @@ class EtherboneBackend:
         self._client = client
         self._poll_sleep_s = poll_sleep_s
         self._unacked_words = 0
+        self._tcp_pipelined = bool(
+            getattr(client, "tcp", False) and hasattr(client, "read_pipelined")
+        )
 
     def _record_writes(self, n_words: int, fence_addr: int) -> None:
+        if self._tcp_pipelined:
+            return
         self._unacked_words += n_words
         if self._unacked_words >= _ETHERBONE_MAX_BURST_WORDS:
             self._client.read(fence_addr)
             self._unacked_words = 0
+
+    async def read_addrs(self, addrs: Sequence[int]) -> list[int]:
+        if self._tcp_pipelined:
+            self._unacked_words = 0
+            return [int(w) & 0xFFFF_FFFF for w in self._client.read_addrs(addrs)]
+        return [await self.read32(a) for a in addrs]
 
     async def read32(self, addr: int) -> int:
         self._unacked_words = 0
@@ -227,6 +238,8 @@ class EtherboneBackend:
 
     async def read_words(self, addr: int, count: int) -> list[int]:
         self._unacked_words = 0
+        if self._tcp_pipelined:
+            return [int(w) & 0xFFFF_FFFF for w in self._client.read_pipelined(addr, count)]
         words: list[int] = []
         offset = 0
         while offset < count:
@@ -240,6 +253,9 @@ class EtherboneBackend:
         return words
 
     async def write_words(self, addr: int, words: Sequence[int]) -> None:
+        if self._tcp_pipelined:
+            self._client.write_pipelined(addr, words)
+            return
         total = len(words)
         offset = 0
         while offset < total:
@@ -781,10 +797,18 @@ class AsyncAccelDriver:
         )
 
     async def perf(self, clk_freq_hz: float | None = None) -> PerfMetrics:
-        cycles = await self.read_csr("perf_cycles")
-        beats = await self.read_csr("perf_bus_beats")
-        sat_rows = await self.read_csr("perf_sat_rows")
-        status = await self.read_csr("status")
+        read_addrs_fn = getattr(self.backend, "read_addrs", None)
+        if read_addrs_fn is not None:
+            addrs = [
+                self.layout.resolve(n, "read_csr").addr
+                for n in ("perf_cycles", "perf_bus_beats", "perf_sat_rows", "status")
+            ]
+            cycles, beats, sat_rows, status = await read_addrs_fn(addrs)
+        else:
+            cycles = await self.read_csr("perf_cycles")
+            beats = await self.read_csr("perf_bus_beats")
+            sat_rows = await self.read_csr("perf_sat_rows")
+            status = await self.read_csr("status")
         req_sat = bool((status >> 5) & 0x1)
 
         freq = float(clk_freq_hz) if clk_freq_hz is not None else self.layout.clk_freq_hz
@@ -1222,6 +1246,62 @@ class StdlibEtherboneClient:
             f"[setun.runtime.driver] Etherbone UDP read timed out @ 0x{addr:08x} "
             f"({self.host}:{self.port})."
         )
+
+    def write_pipelined(self, addr: int, words: Sequence[int]) -> None:
+        assert self._sock is not None and self.tcp
+        total = len(words)
+        tx = bytearray()
+        offset = 0
+        while offset < total:
+            chunk = [int(w) & 0xFFFF_FFFF for w in words[offset : offset + 255]]
+            tx.extend(_encode_eb_write(addr + 4 * offset, chunk))
+            offset += len(chunk)
+        if tx:
+            self._sock.sendall(tx)
+
+    def read_pipelined(self, addr: int, count: int) -> list[int]:
+        assert self._sock is not None and self.tcp
+        chunks: list[tuple[int, int]] = []
+        tx = bytearray()
+        offset = 0
+        while offset < count:
+            c = min(255, count - offset)
+            self._read_id = (self._read_id + 1) & 0xFFFF_FFFF
+            tx.extend(_encode_eb_read(self._read_id, addr + 4 * offset, c))
+            chunks.append((self._read_id, c))
+            offset += c
+        if not chunks:
+            return []
+        self._sock.sendall(tx)
+        out: list[int] = []
+        for exp_id, c in chunks:
+            raw = self._recv_exact_tcp(16 + 4 * c)
+            ret_id, words = _decode_eb_reply(raw, c)
+            if ret_id != exp_id:
+                raise RuntimeError(
+                    f"[setun.runtime.driver] Etherbone TCP id mismatch "
+                    f"(0x{ret_id:08x} != 0x{exp_id:08x})."
+                )
+            out.extend(words)
+        return out
+
+    def read_addrs(self, addrs: Sequence[int]) -> list[int]:
+        assert self._sock is not None and self.tcp
+        cnt = len(addrs)
+        if cnt == 0:
+            return []
+        self._read_id = (self._read_id + 1) & 0xFFFF_FFFF
+        hdr = _EB_PKT_HDR + struct.pack(">BBBB", 0x00, 0x0F, 0, cnt)
+        pkt = hdr + struct.pack(f">I{cnt}I", self._read_id, *(int(a) & 0xFFFF_FFFF for a in addrs))
+        self._sock.sendall(pkt)
+        raw = self._recv_exact_tcp(16 + 4 * cnt)
+        ret_id, words = _decode_eb_reply(raw, cnt)
+        if ret_id != self._read_id:
+            raise RuntimeError(
+                f"[setun.runtime.driver] Etherbone TCP id mismatch "
+                f"(0x{ret_id:08x} != 0x{self._read_id:08x})."
+            )
+        return words
 
 
 def _uartbone_max_write_words(baudrate: int) -> int:

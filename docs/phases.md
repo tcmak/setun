@@ -503,7 +503,7 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 - **Do:** `setun run m1_dense.ttape --backend board --prompt "Once upon a time" --tokenizer tokenizer.json` streaming decoded text tokens to stdout and telemetry footer to stderr.
 - **Accept:**
   - [x] Pre-board (`ref` CLI / `AccelDriver`, `7.4a`): 5 fixed prompts produce all `320/320` (`5 x 64`) greedy tokens & streamed stdout text bit-exact vs `tests/vectors/ref_tokens.json` (`67,200` GEMV launches, `45,557,376` cycles/step)
-  - [ ] Silicon (`board`, `7.4b`): Re-verify 5 fixed prompts x 64 greedy tokens bit-exact on physical FPGA
+  - [x] Silicon (`board`, `7.4b`): Verified all 5 fixed prompts x 64 (`320/320`) greedy tokens & UTF-8 CLI streaming bit-exact on physical DE10-Nano (`366.28 MB/s`, `91.57%` bus util)
 
 ### 7.5 Stability [M] · *Track A*
 - **Accept:**

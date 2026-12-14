@@ -885,15 +885,17 @@ def _audit_ttape(
                     None,
                 )
             vals_off = a_off + FP32_AUX_REC_STRUCT.size
-            for k in range(elem_count):
-                (word,) = struct.unpack_from("<I", a_buf, vals_off + 4 * k)
-                if (word & 0x7F800000) == 0x7F800000:
-                    return (
-                        "TTAPE_ERR_MALFORMED_FP32_AUX",
-                        f"section 0x0007 record[{t_idx}] non-finite IEEE-754 word 0x{word:08x}",
-                        a_base + vals_off + 4 * k,
-                        None,
-                    )
+            words_u32 = np.frombuffer(a_buf, dtype="<u4", count=elem_count, offset=vals_off)
+            non_finite = (words_u32 & 0x7F800000) == 0x7F800000
+            if np.any(non_finite):
+                k = int(np.flatnonzero(non_finite)[0])
+                word = int(words_u32[k])
+                return (
+                    "TTAPE_ERR_MALFORMED_FP32_AUX",
+                    f"section 0x0007 record[{t_idx}] non-finite IEEE-754 word 0x{word:08x}",
+                    a_base + vals_off + 4 * k,
+                    None,
+                )
             a_off += FP32_AUX_REC_STRUCT.size + elem_count * 4
         if a_off != len(a_buf):
             return (
@@ -915,11 +917,16 @@ def validate_ttape(blob: bytes, reader_profile: str = "grouped") -> str:
 def load_ttape_layers(
     blob: bytes,
     reader_profile: str = "grouped",
+    *,
+    _prevalidated_sections: dict[int, bytes] | None = None,
 ) -> list[PackedTernaryTensor]:
     """Validate a .ttape buffer and decode all ternary_dense layers into PackedTernaryTensors."""
-    code, msg, off, sec_map = _audit_ttape(blob, reader_profile=reader_profile)
-    if code != "TTAPE_OK" or sec_map is None:
-        raise TtapeValidationError(code, msg, byte_offset=off)
+    if _prevalidated_sections is not None:
+        sec_map = _prevalidated_sections
+    else:
+        code, msg, off, sec_map = _audit_ttape(blob, reader_profile=reader_profile)
+        if code != "TTAPE_OK" or sec_map is None:
+            raise TtapeValidationError(code, msg, byte_offset=off)
 
     arch_buf = sec_map[TAG_ARCH_DESCRIPTOR]
     weights_buf = sec_map[TAG_WEIGHTS]
@@ -982,11 +989,26 @@ def load_ttape_layers(
         ).reshape(dim_out, row_bytes)
         w_off += layer_bytes
 
-        trits_row_padded = unpack_trits_1d(raw_rows)
-        logical_trits = trits_row_padded[:, :dim_in]
-        out_tensors.append(
-            pack_ternary_tensor(logical_trits, scales_arr, group_size=group_size, shift=shift)
-        )
+        if (dim_in % group_size) == 0:
+            n_groups = dim_in // group_size
+            out_tensors.append(
+                PackedTernaryTensor(
+                    packed_trits=np.ascontiguousarray(
+                        raw_rows.reshape(dim_out, n_groups, group_size // 4), dtype=np.uint8
+                    ),
+                    scales=np.ascontiguousarray(scales_arr, dtype=np.uint16),
+                    n_rows=dim_out,
+                    n_cols=dim_in,
+                    group_size=group_size,
+                    shift=shift,
+                )
+            )
+        else:
+            trits_row_padded = unpack_trits_1d(raw_rows)
+            logical_trits = trits_row_padded[:, :dim_in]
+            out_tensors.append(
+                pack_ternary_tensor(logical_trits, scales_arr, group_size=group_size, shift=shift)
+            )
 
     return out_tensors
 

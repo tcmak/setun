@@ -78,9 +78,13 @@ def open_m1_backend(
     max_rows = max(256, max(p.n_rows for p in projs))
     beat_bits = max(64, 2 * cfg.lanes)
 
-    arena = build_m0_ddr_arena(eff)
+    base_foot = (
+        extra_footprint_bytes
+        if (backend == "board" and extra_footprint_bytes > 0)
+        else build_m0_ddr_arena(eff).total_footprint_bytes
+    )
     batch_scratch = 16 * max_k + 16 * max_rows * 4 + 4096
-    need_b = max(arena.total_footprint_bytes, extra_footprint_bytes) + batch_scratch
+    need_b = max(base_foot, extra_footprint_bytes) + batch_scratch
     ram_needed = ((need_b + 0x10_0000 - 1) // 0x10_0000) * 0x10_0000
     main_ram_size = max(0x40_0000, ram_needed)
 
