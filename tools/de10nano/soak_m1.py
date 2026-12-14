@@ -123,7 +123,10 @@ def main(argv: list[str] | None = None) -> int:
         ddr_manifest=args.ddr_manifest,
         schedule=sched,
     )
-    if not bench_res.bit_exact_vs_ref_int or bench_res.hw_perplexity != bench_res.ref_int_perplexity:
+    if (
+        not bench_res.bit_exact_vs_ref_int
+        or bench_res.hw_perplexity != bench_res.ref_int_perplexity
+    ):
         raise RuntimeError(
             f"[soak] Post-soak perplexity mismatch: hw={bench_res.hw_perplexity} "
             f"vs ref_int={bench_res.ref_int_perplexity}"
@@ -168,12 +171,16 @@ def main(argv: list[str] | None = None) -> int:
         "| Metric | Value |\n"
         "|---|---|\n"
         f"| Window (UTC) | `{started_utc}` -> `{finished_utc}` |\n"
-        f"| Continuous Soak Duration | `{total_elapsed_s:.1f} s` (target `{args.duration_sec:.0f} s`) |\n"
+        f"| Continuous Soak Duration | `{total_elapsed_s:.1f} s` "
+        f"(target `{args.duration_sec:.0f} s`) |\n"
         f"| Arena `FNV-1a-64` | `{arena_crc}` |\n"
-        f"| Canonical Prompt Iterations (`64` tok each) | `{iterations}` (`{generated_tokens}` greedy tokens) |\n"
+        f"| Canonical Prompt Iterations (`64` tok each) | `{iterations}` "
+        f"(`{generated_tokens}` greedy tokens) |\n"
         f"| Hardware `GEMV` Launches | `{total_gemvs:,}` (`{total_steps:,}` forward steps) |\n"
-        f"| Cumulative Physical DDR3 Traffic | `{total_bytes / 1e9:.3f} GB` (`{total_beats:,}` 32-bit beats) |\n"
-        f"| Sustained Bus Utilization / BW | `{bus_util * 100.0:.2f}%` / `{hw_mb_s:.2f} MB/s` @ `{args.clk_mhz:.2f} MHz` |\n"
+        f"| Cumulative Physical DDR3 Traffic | `{total_bytes / 1e9:.3f} GB` "
+        f"(`{total_beats:,}` 32-bit beats) |\n"
+        f"| Sustained Bus Utilization / BW | `{bus_util * 100.0:.2f}%` / "
+        f"`{hw_mb_s:.2f} MB/s` @ `{args.clk_mhz:.2f} MHz` |\n"
         f"| Token Mismatches / CSR Errors | `{mismatches}` / `{hw_errors}` |\n"
         f"| Post-Soak Perplexity (`hw` / `ref_int` / `ref_fp32`) | "
         f"`{bench_res.hw_perplexity:.4f}` / `{bench_res.ref_int_perplexity:.4f}` / "

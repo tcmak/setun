@@ -508,7 +508,7 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 ### 7.5 Stability [M] · *Track A*
 - **Accept:**
   - [x] 1-hour soak (`3703.4 s`, `30` x `64` tokens, `354.30 GB` DDR3) with zero errors or hangs (`reports/soak_m1_de10nano.md`)
-  - [x] post-soak hardware perplexity on fixed sample equals golden integer model (`19.5144 == 19.5144`)
+  - [x] post-soak hardware perplexity on fixed sample equals golden integer model (`34.9998 == 34.9998`)
 
 ### 7.6 Performance vs bound [S] · *Track A*
 - **Do:** compare measured tokens/s with `usable_bandwidth ÷ bytes_read_per_token`.

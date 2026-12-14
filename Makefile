@@ -10,12 +10,12 @@ doctor-lock:
 	@$(PYTHON) scripts/doctor.py --lockfile toolchain.lock --write
 
 lint:
-	$(PYTHON) -m ruff check setun targets tests scripts
-	$(PYTHON) -m ruff format --check setun targets tests scripts
+	$(PYTHON) -m ruff check setun targets tests scripts tools
+	$(PYTHON) -m ruff format --check setun targets tests scripts tools
 
 format:
-	$(PYTHON) -m ruff check --fix setun targets tests scripts
-	$(PYTHON) -m ruff format setun targets tests scripts
+	$(PYTHON) -m ruff check --fix setun targets tests scripts tools
+	$(PYTHON) -m ruff format setun targets tests scripts tools
 
 test:
 	$(PYTHON) -m pytest $(PYTEST_PARALLEL) tests/unit
