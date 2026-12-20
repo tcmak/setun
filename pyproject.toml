@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "setun"
-version = "0.1.0.dev0"
+version = "0.1.0rc1"
 description = "A LiteX-native ternary LLM toolchain: NPU overlay and compiler"
 readme = "README.md"
 license = { text = "BSD-2-Clause" }
