@@ -545,7 +545,7 @@ The order matters more than the dates. Each phase ends at a gate, which is the m
 ### 8.5 Docs and packaging [M] · *deferred*
 - **Do:** tutorial, architecture doc, ADR index, wheels, licence headers, release notes.
 - **Accept:**
-  - [ ] new user reproduces sim demo from README in ≤ 30 min on clean machine
+  - [x] new user reproduces sim demo from README in ≤ 30 min on clean machine (`367 s` cold clone + venv + Verilator build + `561/561` `setun diff`)
 
 ### 8.6 Release v0.1 [S] · *deferred*
 - **Accept:**

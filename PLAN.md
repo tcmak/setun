@@ -114,7 +114,7 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
 
 ### Stage 1 — Soft Launch (`v0.1.0-rc1` · Insider Preview, No Board Needed)
 - [ ] `8.5a` **`README.md` & ADR Index Sync:** Promote `M0`/`M1` silicon summary table from `docs/results.md`, update the legacy `20.99 MHz` OOC note to routed `104.60 MHz` (DE10-Nano) / `105.53 MHz` (ECPIX-5) `0-DSP` figures, and bump ADR range to `ADR-001..017`.
-- [ ] `8.5b` **Clean-Checkout 30-Min Smoke Gate:** Fresh `git clone --recurse-submodules` into a clean venv; run `pip install -e ".[dev]"`, `make doctor`, `setun run models/m0_toy.ttape --backend ref|sim --tokens 16`, and `setun diff` verbatim from `README.md`.
+- [x] `8.5b` **Clean-Checkout 30-Min Smoke Gate (`367 s` measured):** Fresh `git clone --recurse-submodules` into a clean venv; run `pip install -e ".[dev]"`, `make doctor`, `setun run models/m0_toy.ttape --backend ref|sim --tokens 16`, and `setun diff` verbatim from `README.md`.
 - [ ] `8.6a` **Tag `v0.1.0-rc1` Pre-Release:** Attach `setun_de10nano.rbf` (`ffef0de9...`), `build/fpga/de10nano/csr.json`, `setun_ecpix5.bit`, and `reports/*.{json,md}` to GitHub pre-release.
 - [ ] `6.8a` **LiteX Community Preview:** Share technical note on LiteX Discord / mailing list for clean-clone and `attach_ternary_accel()` BYO-board feedback.
 
