@@ -15,7 +15,7 @@ make doctor
 Ensure the deterministic `M0` toy container (`models/m0_toy.ttape`, `d_model=64, G=64`) exists:
 
 ```bash
-python3 -m scripts.make_toy --size tiny --out models/m0_toy.ttape
+python3 -m scripts.make_toy --size tiny --ttape-out models/m0_toy.ttape
 ```
 
 ## 2. Run 16-Token Greedy Decode (`ref` vs. `sim`)
@@ -44,7 +44,7 @@ Example `stderr` output from `--backend sim`:
 
 ```text
 [setun run] backend=sim model=m0-tiny prompt=[1] tokens=16 forward_steps=17 gemv_calls=238
-[setun perf] total_cycles=206568 cycles/tok=12151.1 bus_beats=109888 bus_util=53.20% bytes_moved=439552 MB/s=2.1279 (clk=1.00 MHz)
+[setun perf] total_cycles=135116 cycles/tok=7948.0 bus_beats=109888 bus_util=81.33% bytes_moved=439552 MB/s=3.2531 (clk=1.00 MHz)
 ```
 
 * **`forward_steps` / `gemv_calls`:** `1` prompt token + `16` generated steps = `17` forward passes x `14` ternary projections (`7` per layer x `2` layers) = `238` hardware GEMV launches.
