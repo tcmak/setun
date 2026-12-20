@@ -1,7 +1,13 @@
-# Next Up
+# Next Up — Two-Stage `v0.1` Holiday Launch Plan
 
-- **Current Focus:** Gate 7 (`v0.1` M1 Silicon Demo) **PASSED** — Optional Inline Power Meter Stamp (`8.3b` `--power-watts`), Public Showcase (`6.8`), & Native C99 Edge Runner (`ttape-runner` / `veriObjC` via `setun export-edge`)
-- **Completed Gate 6 & Gate 7 Silicon Milestones (DE10-Nano `5CSEBA6U23I7`):**
-  - **`4096 x 4096` Strict 4-Corner 0-DSP Timing Closure (`6.3`):** `104.60 MHz` (`WNS = +0.440 ns`, `9,580` ALMs, `81` M10K, `0` DSPs).
-  - **Gate 6 (`M0` Silicon):** `561/561` ops, `256`-token soak, `3,422.98 tok/s` HW decode (`reports/bench_m0_de10nano.md`).
-  - **Gate 7 (`M1` `700M` Silicon Demo — `7.2b`–`7.6` COMPLETE):** `822/822` 24-layer ops; `320/320` canonical tokens; `3703.4 s` 1-hour DDR3 soak (`1,920` tokens, `354.30 GB`, `0` errors, post-soak `ppl=34.9998`); `2.01 tok/s` HW decode (`91.57%` of `2.195 tok/s` roofline) & `11.87 tok/s` prefill in `docs/results.md`.
+- **Sealed Baseline (`Gate 6` & `Gate 7` PASSED):** DE10-Nano `4096x4096` `0-DSP` bitstream closed at `104.60 MHz` (`+0.440 ns` WNS, `9,580` ALMs, `81` M10K); `M1` `700M` verified `822/822` ops & `320/320` canonical tokens bit-exact (`2.01 tok/s` HW decode, `11.87 tok/s` HW prefill, `91.57%` bus util) + `3703.4 s` (`354.30 GB`) 1-hour DDR3 soak (`0` errors) + `docs/results.md`.
+
+## Stage 1: Soft Launch (`v0.1.0-rc1` — Laptop/WSL2 Only, No Board Required)
+1. [ ] **`8.5a` `README.md` Sync:** Promote `M0`/`M1` silicon table from `docs/results.md`, update legacy `20.99 MHz` OOC prose to `104.60 MHz` / `105.53 MHz` routed `0-DSP` figures, and update ADR range (`ADR-001..017`).
+2. [ ] **`8.5b` Clean-Clone Gate (`<= 30 min`):** Fresh `git clone --recurse-submodules` -> `pip install -e ".[dev]"` -> `make doctor` -> `setun run models/m0_toy.ttape --backend sim --tokens 16` + `setun diff`.
+3. [ ] **`8.6a` & `6.8a` Tag `v0.1.0-rc1` + LiteX Preview:** Upload `.rbf`, `.bit`, `csr.json`, and `reports/` to GitHub pre-release; share on LiteX Discord.
+
+## Stage 2: Official Launch (`v0.1.0` — Standalone DE10-Nano Demo)
+1. [ ] **`8.1c-demo` Untethered Cortex-A9 C99 Runner:** `setun export-edge` -> native `/dev/mem` C99 + NEON execution in `ttape-runner` (`~1.8–2.0 tok/s` live terminal wall-clock, no PC tethered).
+2. [ ] **`8.3b` Power Meter Stamp:** Measure DE10-Nano watts and run `setun bench --backend board --power-watts <W>` to populate `J/tok`.
+3. [ ] **`6.8b` & `8.6b` Media, `v0.1.0` Tag & Public Launch:** Add board photo + 15s terminal clip, tag `v0.1.0`, and post to `r/FPGA` and `Show HN`.

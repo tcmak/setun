@@ -96,7 +96,7 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
 - **Track B — Full Decoder on Chip with Command Sequencer (Gate 4):** `4.1`–`4.8`, `4.10`, `4.11`.
 - **Track C — Hardware Command-Schedule Emitter `setun pack-schedule | inspect` (Gate 5):** Lower `.ttape` layer graphs into static DMA/command-sequencer descriptor tables (`5.1`–`5.8`; strictly hardware descriptor packing, not a general host compiler).
 - **Track D — Minimal Board Driver & Hardware CLI (`setun run | bench`):** Thin UART/DMA/Etherbone/`devmem` driver in `setun/runtime/`, `--schedule` fast-path execution in `setun run`, and cycle/throughput/power measurement harness (`8.1`, `8.3`; zero HTTP/serving stack):
-  - [ ] `8.1` Stateful runtime sessions, KV continuation & launch schedules (`setun/runtime/`, `setun run`)
+  - [x] `8.1` Stateful runtime sessions, KV continuation & launch schedules (`setun/runtime/`, `setun run`)
     - [x] `8.1a` Stateful `M1Session` (`open_m1_session`), KV cache `reset(keep_prefix)` / `continue_turn()`, incremental token & UTF-8 text streaming (`stream_tokens`, `stream_text`), and deterministic `argmax_sample` — bit-exact vs single-pass golden model on identical multi-turn token history (`ref` & `sim`)
     - [x] `8.1b` Precompiled DDR launch schedule (`M1LaunchSchedule`, `setun run --schedule`) & multi-turn `--turn` CLI execution eliminating per-step descriptor recomputation
     - [x] `8.1c` Zero-parse `mmap` edge ABI exporter (`.sched.bin`, `.weights.bin`, `setun_abi.h`) packing little-endian tile descriptors, non-ternary host tensors (`embed_tokens`, `RMSNorm`/`SubLN`, `lm_head`, BPE vocab), and FNV-1a-64 stamps for external native runners (e.g. `veriObjC` in a separate repo)
@@ -107,3 +107,19 @@ Draft 0.4 · 2026-11-21 · companion to [README.md](README.md) · full task cata
 - **Track E — Prefill & GEMM Batching (`4.9`, `8.4`):**
   - [x] `4.9` Batched tile prefill baseline (`forward_m1_prefill`, `HybridM1Runner.prefill_tokens`, `HybridM0Runner.prefill_tokens`): 64-token prompt leaves KV cache & final hidden state `0`-ULP bit-identical to golden (`ref` & Verilator `sim`)
   - [x] `8.4` Batched stripe-replay GEMM prefill (`cfg.batch_m1`, `B = 1..16`, `setun bench --prefill-batch-size 16`): `>= 4x` faster 512-token TTFT vs token-by-token
+
+---
+
+## Gate 8 (`v0.1` Release): Two-Stage Holiday Launch Checklist
+
+### Stage 1 — Soft Launch (`v0.1.0-rc1` · Insider Preview, No Board Needed)
+- [ ] `8.5a` **`README.md` & ADR Index Sync:** Promote `M0`/`M1` silicon summary table from `docs/results.md`, update the legacy `20.99 MHz` OOC note to routed `104.60 MHz` (DE10-Nano) / `105.53 MHz` (ECPIX-5) `0-DSP` figures, and bump ADR range to `ADR-001..017`.
+- [ ] `8.5b` **Clean-Checkout 30-Min Smoke Gate:** Fresh `git clone --recurse-submodules` into a clean venv; run `pip install -e ".[dev]"`, `make doctor`, `setun run models/m0_toy.ttape --backend ref|sim --tokens 16`, and `setun diff` verbatim from `README.md`.
+- [ ] `8.6a` **Tag `v0.1.0-rc1` Pre-Release:** Attach `setun_de10nano.rbf` (`ffef0de9...`), `build/fpga/de10nano/csr.json`, `setun_ecpix5.bit`, and `reports/*.{json,md}` to GitHub pre-release.
+- [ ] `6.8a` **LiteX Community Preview:** Share technical note on LiteX Discord / mailing list for clean-clone and `attach_ternary_accel()` BYO-board feedback.
+
+### Stage 2 — Official Launch (`v0.1.0` · Untethered Public Hardware Showcase)
+- [ ] `8.1c-demo` **Untethered Cortex-A9 C99 Execution (`~1.8–2.0 tok/s` Live Wall-Clock):** Run `setun export-edge` (`.sched.bin`, `.weights.bin`, `setun_abi.h`) and wire `/dev/mem` C99 + ARMv7 NEON inference in `ttape-runner` on DE10-Nano with no PC attached.
+- [ ] `8.3b` **Inline Power Stamp (`J/tok`):** Measure DE10-Nano load watts and run `setun bench --backend board --power-watts <W>` to populate `hw_joules_per_token` in `reports/bench_m1_de10nano.{json,md}` and `docs/results.md`.
+- [ ] `6.8b` **Showcase Media Assets:** Add DE10-Nano desk photo + 15–20s live terminal clip (`~2 tok/s`, `0` DSPs, `91.57%` bus util) to `README.md` and `docs/results.md`.
+- [ ] `8.6b` **Tag `v0.1.0` Official Release & Publish (`Gate 8`):** Fold in `rc1` feedback, tag `v0.1.0`, and post showcase to `r/FPGA` and `Show HN`.
