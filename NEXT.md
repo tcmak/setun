@@ -5,7 +5,7 @@
 ## Stage 1: Soft Launch (`v0.1.0-rc1` — Laptop/WSL2 Only, No Board Required)
 1. [ ] **`8.5a` `README.md` Sync:** Promote `M0`/`M1` silicon table from `docs/results.md`, update legacy `20.99 MHz` OOC prose to `104.60 MHz` / `105.53 MHz` routed `0-DSP` figures, and update ADR range (`ADR-001..017`).
 2. [x] **`8.5b` Clean-Clone Gate (`367 s` <= `30 min`):** Fresh `git clone --recurse-submodules` -> `pip install -e ".[dev]"` -> `make doctor` -> `setun run models/m0_toy.ttape --backend sim --tokens 16` + `setun diff`.
-3. [ ] **`8.6a` & `6.8a` Tag `v0.1.0-rc1` + LiteX Preview:** Upload `.rbf`, `.bit`, `csr.json`, and `reports/` to GitHub pre-release; share on LiteX Discord.
+3. [ ] **`6.8a` LiteX Preview (`8.6a` `v0.1.0-rc1` tagged at `7200c4c`):** Upload `.rbf`, `.bit`, `csr.json`, and `reports/` to GitHub pre-release; share on LiteX Discord.
 
 ## Stage 2: Official Launch (`v0.1.0` — Standalone DE10-Nano Demo)
 1. [ ] **`8.1c-demo` Untethered Cortex-A9 C99 Runner:** `setun export-edge` -> native `/dev/mem` C99 + NEON execution in `ttape-runner` (`~1.8–2.0 tok/s` live terminal wall-clock, no PC tethered).
